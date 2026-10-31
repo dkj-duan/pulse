@@ -108,7 +108,7 @@ onMounted(() => {
   connTimer = setInterval(loadConns, 5000);
 });
 let connTimer: ReturnType<typeof setInterval> | null = null;
-const connPorts = ref(new Map<number, Set<number>>()); // pid -> 端口集合
+const connPorts = ref(new Map<number, Set<number>>()); // 端口 -> 占用它的 pid 集合
 
 async function loadConns(): Promise<void> {
   try {
@@ -117,14 +117,15 @@ async function loadConns(): Promise<void> {
     >("get_netstat_connections");
     const map = new Map<number, Set<number>>();
     for (const c of conns) {
-      let set = map.get(c.pid);
-      if (!set) {
-        set = new Set();
-        map.set(c.pid, set);
-      }
       for (const addr of [c.local, c.remote]) {
         const port = Number(addr.split(":").pop());
-        if (port) set.add(port);
+        if (!port) continue;
+        let set = map.get(port);
+        if (!set) {
+          set = new Set();
+          map.set(port, set);
+        }
+        set.add(c.pid);
       }
     }
     connPorts.value = map;
@@ -435,7 +436,7 @@ const searchRows = computed<Row[]>(() => {
   // 纯数字 = PID 或端口「精确」匹配;否则按进程名子串匹配
   const isNumeric = /^\d+$/.test(q);
   const qNum = isNumeric ? Number(q) : 0;
-  const portPids = isNumeric ? connPorts.value.get(qNum) : undefined;
+  const portPids = isNumeric ? connPorts.value.get(qNum) : undefined; // 占用该端口的 pid 集合
   return procs.value
     .filter((p) => {
       if (isNumeric) {
@@ -512,7 +513,7 @@ async function kill(pid: number): Promise<void> {
     <div class="page-body">
     <div v-if="error" class="error">{{ error }}</div>
 
-    <section v-if="!searching || searchRows.length > 0" class="group-card">
+    <section class="group-card">
       <div class="group-head">
         <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" /><path d="M9 21 h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></svg>
         <span class="g-title">{{ searching ? t("proc.searchResults") : t("proc.apps") }}</span>
