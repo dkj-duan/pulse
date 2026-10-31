@@ -6,7 +6,7 @@ import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import { currentMonitor, cursorPosition } from "@tauri-apps/api/window";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { initStore, loadWidgetCfg, store, type WidgetCfg } from "../store";
-import "../theme";
+import { isDark } from "../theme";
 import { fmtBytes, fmtSpeed, fmtUptime, pctColor } from "../utils";
 
 const win = getCurrentWebviewWindow();
@@ -19,6 +19,28 @@ let hzTimer: number | undefined;
 const cfg = ref<WidgetCfg>(loadWidgetCfg());
 const pingMs = ref<number | null>(null);
 const hz = ref<number | null>(null);
+
+/* 底色透明度(深浅两套基色)+ 整体字号缩放 */
+const widgetBg = computed(() => {
+  const o = Math.min(1, Math.max(0.3, cfg.value.opacity ?? 0.82));
+  return isDark.value
+    ? `rgba(21, 24, 29, ${o.toFixed(2)})`
+    : `rgba(255, 255, 255, ${Math.min(1, o + 0.08).toFixed(2)})`;
+});
+const widgetZoom = computed(() => {
+  const f = Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1));
+  return f === 1 ? undefined : f;
+});
+
+/* CPU 迷你趋势线:最近 60 个采样点 */
+const sparkPoints = computed(() => {
+  const pts = store.history.slice(-60);
+  if (pts.length < 2) return "";
+  const stepX = 120 / (pts.length - 1);
+  return pts
+    .map((s, i) => `${(i * stepX).toFixed(1)},${(22 - (s.cpuTotal / 100) * 20 - 1).toFixed(1)}`)
+    .join(" ");
+});
 
 /* ══ 一键收起：胶囊模式 ══ */
 const collapsed = ref(localStorage.getItem("pulse-widget-collapsed") === "1");
@@ -396,6 +418,7 @@ const memText = computed(() => {
 <template>
   <div
     class="widget"
+    :style="{ background: widgetBg, zoom: widgetZoom }"
     v-widget-drag
     :data-dock="dock !== 'none' ? dock : undefined"
     :data-hidden="docked || undefined"
@@ -426,7 +449,12 @@ const memText = computed(() => {
     <div v-if="!collapsed" class="w-rows">
       <div v-for="r in rows" :key="r.key" class="w-row" :title="`${r.label}: ${r.value}`">
         <span class="w-label">{{ r.label }}</span>
-        <div v-if="r.bar != null" class="w-bar">
+        <div v-if="r.key === 'cpu' && cfg.showSpark" class="w-spark">
+          <svg viewBox="0 0 120 24" preserveAspectRatio="none">
+            <polyline :points="sparkPoints" fill="none" stroke="var(--wt-accent)" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div v-else-if="r.bar != null" class="w-bar">
           <i :style="{ width: `${Math.min(100, r.bar)}%`, background: r.color ?? 'var(--wt-accent)' }"></i>
         </div>
         <b class="w-val" :style="{ color: r.color }">{{ r.value }}</b>
@@ -615,6 +643,16 @@ const memText = computed(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.w-spark {
+  flex: 1 1 auto;
+  height: 22px;
+  min-width: 0;
+}
+.w-spark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 .w-bar {
   flex: 1 1 auto;

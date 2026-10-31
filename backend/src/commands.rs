@@ -383,6 +383,15 @@ pub fn set_widget_visible(app: AppHandle, visible: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn set_widget_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let win = app
+        .get_webview_window("widget")
+        .ok_or_else(|| "悬浮窗未创建".to_string())?;
+    win.set_ignore_cursor_events(enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn is_widget_visible(app: AppHandle) -> bool {
     app.get_webview_window("widget")
         .map(|w| w.is_visible().unwrap_or(false))

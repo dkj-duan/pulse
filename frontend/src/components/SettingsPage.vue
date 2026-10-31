@@ -39,6 +39,27 @@ const dataMessage = ref("");
 
 const widgetVisible = ref(false);
 const widgetCfg = reactive(loadWidgetCfg());
+const clickThrough = ref(false);
+
+async function toggleClickThrough(): Promise<void> {
+  const next = !clickThrough.value;
+  try {
+    await invoke("set_widget_click_through", { enabled: next });
+    clickThrough.value = next;
+  } catch (e) {
+    message.value = `设置失败：${String(e)}`;
+    setTimeout(() => (message.value = ""), 3000);
+  }
+}
+
+function saveWidgetDisplay(): void {
+  saveWidgetCfg({
+    items: [...widgetCfg.items],
+    showSpark: widgetCfg.showSpark,
+    opacity: widgetCfg.opacity,
+    fontScale: widgetCfg.fontScale,
+  });
+}
 
 function toggleWidgetItem(key: string): void {
   const i = widgetCfg.items.indexOf(key);
@@ -96,6 +117,11 @@ onMounted(async () => {
     widgetVisible.value = await invoke<boolean>("is_widget_visible");
   } catch {
     widgetVisible.value = false;
+  }
+  try {
+    clickThrough.value = await invoke<boolean>("is_widget_click_through");
+  } catch {
+    clickThrough.value = false;
   }
   try {
     staticInfo.value = await invoke<StaticInfo>("get_system_static");
@@ -199,6 +225,43 @@ function updateAlert(): void {
                 placeholder="223.5.5.5"
                 @change="saveWidgetCfg({ items: [...widgetCfg.items], pingHost: widgetCfg.pingHost })"
               />
+            </div>
+            <div v-if="widgetVisible" class="widget-display">
+              <div class="wd-row">
+                <span class="wd-label">CPU 趋势线</span>
+                <button class="switch" :class="{ on: widgetCfg.showSpark }" @click="widgetCfg.showSpark = !widgetCfg.showSpark; saveWidgetDisplay()">
+                  <span class="knob"></span>
+                </button>
+              </div>
+              <div class="wd-row">
+                <span class="wd-label">底色透明度</span>
+                <input
+                  type="range"
+                  min="30"
+                  max="100"
+                  :value="Math.round((widgetCfg.opacity ?? 0.82) * 100)"
+                  @change="widgetCfg.opacity = Number(($event.target as HTMLInputElement).value) / 100; saveWidgetDisplay()"
+                />
+                <span class="wd-val mono">{{ Math.round((widgetCfg.opacity ?? 0.82) * 100) }}%</span>
+              </div>
+              <div class="wd-row">
+                <span class="wd-label">界面字号</span>
+                <Seg
+                  :model-value="widgetCfg.fontScale ?? 1"
+                  :options="[
+                    { value: 0.9, label: '小' },
+                    { value: 1, label: '标准' },
+                    { value: 1.15, label: '大' },
+                  ]"
+                  @update:model-value="widgetCfg.fontScale = Number($event); saveWidgetDisplay()"
+                />
+              </div>
+              <div class="wd-row">
+                <span class="wd-label">鼠标点击穿透</span>
+                <button class="switch" :class="{ on: clickThrough }" @click="toggleClickThrough">
+                  <span class="knob"></span>
+                </button>
+              </div>
             </div>
           </div>
           <button class="switch" :class="{ on: widgetVisible }" @click="toggleWidget">
@@ -483,6 +546,31 @@ function updateAlert(): void {
 .ping-target input:focus {
   border-color: var(--accent);
   background: var(--bg-panel);
+}
+.widget-display {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.wd-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.wd-label {
+  flex: 0 0 92px;
+}
+.wd-row input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+.wd-val {
+  flex: 0 0 42px;
+  text-align: right;
+  color: var(--text-1);
 }
 .row-text {
   min-width: 0;

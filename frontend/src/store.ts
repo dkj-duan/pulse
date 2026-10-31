@@ -27,6 +27,12 @@ export interface WidgetCfg {
   items: string[];
   /** 延迟测试目标（IPv4 或域名），默认 223.5.5.5 */
   pingHost?: string;
+  /** CPU 行迷你趋势线 */
+  showSpark?: boolean;
+  /** 底色不透明度 0.3-1 */
+  opacity?: number;
+  /** 整体字号缩放 0.85-1.15 */
+  fontScale?: number;
 }
 
 export function loadWidgetCfg(): WidgetCfg {
@@ -39,7 +45,7 @@ export function loadWidgetCfg(): WidgetCfg {
   } catch {
     // 解析失败用默认
   }
-  return { items: [...DEFAULT_WIDGET_ITEMS], pingHost: "223.5.5.5" };
+  return { items: [...DEFAULT_WIDGET_ITEMS], pingHost: "223.5.5.5", showSpark: false, opacity: 0.82, fontScale: 1 };
 }
 
 export function saveWidgetCfg(cfg: WidgetCfg): void {

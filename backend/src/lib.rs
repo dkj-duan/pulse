@@ -150,6 +150,7 @@ pub fn run() {
             commands::get_services,
             commands::control_service,
             commands::set_widget_visible,
+            commands::set_widget_click_through,
             commands::is_widget_visible,
             commands::ping_latency,
             commands::get_refresh_rate,
