@@ -125,4 +125,14 @@ export interface AlertConfig {
   diskFreeGb: number;
   gpuTempEnabled: boolean;
   gpuTemp: number;
+  netDailyEnabled: boolean;
+  netDailyGb: number;
+  procCpuEnabled: boolean;
+  procCpuPct: number;
+}
+
+export interface AlertEntry {
+  ts: number;
+  rule: string;
+  message: string;
 }

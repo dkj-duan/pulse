@@ -30,6 +30,14 @@ pub struct MinuteStat {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AlertEntry {
+    pub ts: i64,
+    pub rule: String,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HistorySummary {
     pub avg_cpu: f64,
     pub max_cpu: f64,
@@ -65,7 +73,12 @@ impl HistoryDb {
                 disk_r_avg   REAL NOT NULL,
                 disk_w_avg   REAL NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_minute_stats_ts ON minute_stats(ts);",
+            CREATE INDEX IF NOT EXISTS idx_minute_stats_ts ON minute_stats(ts);
+            CREATE TABLE IF NOT EXISTS alert_log (
+                ts      INTEGER PRIMARY KEY,
+                rule    TEXT NOT NULL,
+                message TEXT NOT NULL
+            );",
         )
         .map_err(|e| e.to_string())?;
         // 清理过期数据
@@ -134,6 +147,41 @@ impl HistoryDb {
         }
     }
 
+    /// 告警写入历史库（同分钟只留最后一条）
+    pub fn log_alert(&self, ts: i64, rule: &str, message: &str) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO alert_log (ts, rule, message) VALUES (?1, ?2, ?3)",
+            rusqlite::params![ts, rule, message],
+        );
+    }
+
+    pub fn alert_log(&self, limit: u32) -> Vec<AlertEntry> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stmt = match conn.prepare(
+            "SELECT ts, rule, message FROM alert_log ORDER BY ts DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([limit], |r| {
+            Ok(AlertEntry {
+                ts: r.get(0)?,
+                rule: r.get(1)?,
+                message: r.get(2)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn clear_alert_log(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn.execute("DELETE FROM alert_log", []);
+    }
+
     pub fn summary(&self, start_ms: i64) -> HistorySummary {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let result = conn.query_row(
@@ -162,6 +210,17 @@ impl HistoryDb {
             tx_total: 0,
             minutes: 0,
         })
+    }
+
+    /// 某时刻以来的累计网络流量（收 + 发，字节）
+    pub fn net_bytes_since(&self, start_ms: i64) -> u64 {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            "SELECT COALESCE(SUM(net_rx_bytes + net_tx_bytes),0) FROM minute_stats WHERE ts >= ?1",
+            [start_ms],
+            |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
+        )
+        .unwrap_or(0)
     }
 
     /// 导出区间数据为 CSV（UTF-8 带 BOM，Excel 可直接打开），返回行数
@@ -197,6 +256,10 @@ impl HistoryDb {
         std::fs::write(path, out).map_err(|e| format!("写入文件失败：{e}"))?;
         Ok(rows.len() as u32)
     }
+}
+
+pub fn now_ms_i64() -> i64 {
+    now_ms() as i64
 }
 
 pub fn now_ms() -> i64 {

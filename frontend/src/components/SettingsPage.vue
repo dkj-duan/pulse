@@ -2,7 +2,7 @@
 import { onMounted, reactive, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { StaticInfo } from "../types";
+import type { AlertEntry, StaticInfo } from "../types";
 import { DEFAULT_ALERT_CONFIG, loadAlertConfig, loadWidgetCfg, saveAlertConfig, saveWidgetCfg, WIDGET_ITEMS } from "../store";
 import { setMode, theme, type ThemeMode } from "../theme";
 import Seg from "./Seg.vue";
@@ -52,6 +52,32 @@ const message = ref("");
 
 const alertCfg = reactive({ ...DEFAULT_ALERT_CONFIG });
 
+/* 告警记录 */
+const alertLog = ref<AlertEntry[]>([]);
+
+async function loadAlertLog(): Promise<void> {
+  try {
+    alertLog.value = await invoke<AlertEntry[]>("get_alert_log", { limit: 50 });
+  } catch {
+    alertLog.value = [];
+  }
+}
+
+async function clearAlertLog(): Promise<void> {
+  try {
+    await invoke("clear_alert_log");
+    alertLog.value = [];
+  } catch {
+    /* 忽略 */
+  }
+}
+
+function fmtLogTime(ts: number): string {
+  const d = new Date(ts);
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
   { value: "auto", label: "自动" },
   { value: "light", label: "浅色" },
@@ -60,6 +86,7 @@ const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
 
 onMounted(async () => {
   void loadSampleConfig();
+  void loadAlertLog();
   try {
     autostart.value = await invoke<boolean>("get_autostart");
   } catch {
@@ -239,7 +266,49 @@ function updateAlert(): void {
               <span class="knob"></span>
             </button>
           </div>
+          <div class="row row-sep">
+            <div class="row-text">
+              <div class="row-title">当日流量超额</div>
+              <div class="rule-inputs">
+                <label>当日累计收发超过 <input v-model.number="alertCfg.netDailyGb" type="number" min="1" max="1000" @change="updateAlert" /> GB</label>
+              </div>
+            </div>
+            <button class="switch" :class="{ on: alertCfg.netDailyEnabled }" @click="alertCfg.netDailyEnabled = !alertCfg.netDailyEnabled; updateAlert()">
+              <span class="knob"></span>
+            </button>
+          </div>
+          <div class="row row-sep">
+            <div class="row-text">
+              <div class="row-title">单进程 CPU 过高</div>
+              <div class="rule-inputs">
+                <label>任一进程超过 <input v-model.number="alertCfg.procCpuPct" type="number" min="10" max="100" @change="updateAlert" /> %</label>
+              </div>
+            </div>
+            <button class="switch" :class="{ on: alertCfg.procCpuEnabled }" @click="alertCfg.procCpuEnabled = !alertCfg.procCpuEnabled; updateAlert()">
+              <span class="knob"></span>
+            </button>
+          </div>
         </template>
+      </div>
+    </section>
+
+    <section class="group">
+      <h3 class="group-title">告警记录</h3>
+      <div class="panel">
+        <div class="log-head">
+          <span class="row-desc">最近 50 条 · 随历史数据库保留</span>
+          <span class="log-actions">
+            <button class="btn" @click="loadAlertLog">刷新</button>
+            <button class="btn" @click="clearAlertLog">清空</button>
+          </span>
+        </div>
+        <div v-if="alertLog.length" class="alert-list">
+          <div v-for="a in alertLog" :key="a.ts" class="alert-item">
+            <span class="a-time mono">{{ fmtLogTime(a.ts) }}</span>
+            <span class="a-msg" :title="a.message">{{ a.message }}</span>
+          </div>
+        </div>
+        <div v-else class="log-none">暂无告警记录</div>
       </div>
     </section>
 
@@ -445,6 +514,47 @@ function updateAlert(): void {
   font-size: 12px;
   color: var(--green);
   padding: 0 0 10px;
+}
+.log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0 6px;
+}
+.log-actions {
+  display: flex;
+  gap: 6px;
+}
+.alert-list {
+  max-height: 300px;
+  overflow-y: auto;
+}
+.alert-item {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.alert-item:last-child {
+  border-bottom: none;
+}
+.a-time {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+.a-msg {
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-none {
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
+  padding: 18px 0;
 }
 .kv {
   display: flex;

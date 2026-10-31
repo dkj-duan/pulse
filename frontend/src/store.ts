@@ -59,6 +59,10 @@ export const DEFAULT_ALERT_CONFIG: AlertConfig = {
   diskFreeGb: 10,
   gpuTempEnabled: true,
   gpuTemp: 85,
+  netDailyEnabled: false,
+  netDailyGb: 10,
+  procCpuEnabled: false,
+  procCpuPct: 80,
 };
 
 export function loadAlertConfig(): AlertConfig {

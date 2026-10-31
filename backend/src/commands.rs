@@ -290,6 +290,29 @@ pub fn export_history_csv(
 }
 
 #[tauri::command]
+pub fn get_alert_log(state: State<'_, AppState>, limit: u32) -> Vec<crate::history::AlertEntry> {
+    let guard = state
+        .history_db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_ref() {
+        Some(db) => db.alert_log(limit),
+        None => Vec::new(),
+    }
+}
+
+#[tauri::command]
+pub fn clear_alert_log(state: State<'_, AppState>) {
+    let guard = state
+        .history_db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(db) = guard.as_ref() {
+        db.clear_alert_log();
+    }
+}
+
+#[tauri::command]
 pub fn get_startup_items() -> Vec<StartupItem> {
     crate::startup::get_startup_items()
 }
