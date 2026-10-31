@@ -103,11 +103,20 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
     // sysinfo 的进程 CPU 是单核归一化（16 线程最多 1600%），
     // 这里除以核心数，与任务管理器「整机占用」口径对齐（最多 100%）
     let ncpu = sys.cpus().len().max(1) as f32;
-    let net_bps = state
-        .net_bps
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    // 网速来源:管理员走 ETW(全量),否则 TCP EStats(仅 TCP)
+    let net_bps = if crate::nettrace::active() {
+        state
+            .net_bps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    } else {
+        state
+            .tcp_bps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    };
     // 内存口径对齐任务管理器(专用工作集);查询失败回退 sysinfo 的 RSS
     let pws = crate::ntutil::private_working_sets();
     let app_windows = crate::winlist::app_windows();

@@ -8,6 +8,7 @@ mod ntutil;
 mod sampler;
 mod services;
 mod startup;
+mod tcpspeed;
 mod verinfo;
 mod updater;
 mod winlist;
@@ -46,6 +47,10 @@ pub struct AppState {
     pub net_bps: Mutex<HashMap<u32, (u64, u64)>>,
     /// 检查更新后暂存的 Update 对象(供安装命令使用)
     pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
+    /// TCP EStats 累计基线(非管理员网速路径)
+    pub tcp_prev: Mutex<HashMap<crate::tcpspeed::ConnKey, (u64, u64)>>,
+    /// TCP EStats 每 tick 速率(pid -> (rx, tx))
+    pub tcp_bps: Mutex<HashMap<u32, (u64, u64)>>,
 }
 
 impl AppState {
@@ -63,6 +68,8 @@ impl AppState {
             net_prev: Mutex::new(HashMap::new()),
             net_bps: Mutex::new(HashMap::new()),
             pending_update: Mutex::new(None),
+            tcp_prev: Mutex::new(HashMap::new()),
+            tcp_bps: Mutex::new(HashMap::new()),
         }
     }
 }

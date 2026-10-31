@@ -18,15 +18,9 @@ const SORTS: { key: SortKey; label: string }[] = [
 ];
 const sortOptions = computed(() => SORTS.map((s) => ({ value: s.key, label: t(`proc.sort.${s.key}`) })));
 
-/* ETW 每进程网速:仅管理员身份运行时可用 */
-const netAvail = ref(false);
-onMounted(async () => {
-  try {
-    netAvail.value = await invoke<boolean>("nettrace_available");
-  } catch {
-    netAvail.value = false;
-  }
-});
+/* 每进程网速:管理员走 ETW(全量),普通权限仅统计 TCP */
+const etwActive = ref(false);
+const netAvail = ref(true);
 
 const procs = ref<ProcInfo[]>([]);
 const sortBy = ref<SortKey>("cpu");
@@ -107,6 +101,39 @@ async function refresh(): Promise<void> {
 onMounted(() => {
   refresh();
   timer = setInterval(refresh, 2000);
+  void invoke<boolean>("nettrace_available")
+    .then((v) => (etwActive.value = v))
+    .catch(() => {});
+  loadConns();
+  connTimer = setInterval(loadConns, 5000);
+});
+let connTimer: ReturnType<typeof setInterval> | null = null;
+const connPorts = ref(new Map<number, Set<number>>()); // pid -> 端口集合
+
+async function loadConns(): Promise<void> {
+  try {
+    const conns = await invoke<
+      { pid: number; local: string; remote: string }[]
+    >("get_netstat_connections");
+    const map = new Map<number, Set<number>>();
+    for (const c of conns) {
+      let set = map.get(c.pid);
+      if (!set) {
+        set = new Set();
+        map.set(c.pid, set);
+      }
+      for (const addr of [c.local, c.remote]) {
+        const port = Number(addr.split(":").pop());
+        if (port) set.add(port);
+      }
+    }
+    connPorts.value = map;
+  } catch {
+    /* 忽略 */
+  }
+}
+onBeforeUnmount(() => {
+  if (connTimer) clearInterval(connTimer);
 });
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer);
@@ -405,8 +432,14 @@ const bgRows = computed<Row[]>(() => {
 const searchRows = computed<Row[]>(() => {
   const q = search.value.trim().toLowerCase();
   if (!q) return [];
+  const portPids = connPorts.value.get(Number(q));
   return procs.value
-    .filter((p) => p.name.toLowerCase().includes(q) || String(p.pid).includes(q))
+    .filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        String(p.pid).includes(q) ||
+        (portPids != null && portPids.has(p.pid))
+    )
     .map((p) => ({
       p,
       depth: 0,
@@ -465,7 +498,7 @@ async function kill(pid: number): Promise<void> {
   <div class="page rise">
     <header class="toolbar">
       <h1>进程</h1>
-      <span class="t-sub">{{ procs.length }} · {{ appRows.length }} {{ t("common.app") }}<span v-if="!netAvail"> · {{ t("proc.netHint") }}</span></span>
+      <span class="t-sub">{{ procs.length }} · {{ appRows.length }} {{ t("common.app") }}<span v-if="!etwActive"> · {{ t("proc.netHint") }}</span></span>
       <div class="t-right">
         <input v-model="search" class="search" type="text" :placeholder="t('proc.search')" />
         <Seg v-model="sortBy" :options="sortOptions" />

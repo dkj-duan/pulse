@@ -71,6 +71,7 @@ pub fn start(app: tauri::AppHandle) {
         return;
     }
     std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
         let event_app = app.clone();
         let callback =
             move |record: &EventRecord, locator: &SchemaLocator| {
@@ -85,6 +86,11 @@ pub fn start(app: tauri::AppHandle) {
             }
         };
 
+        // 残留的同名会话(上次进程被强杀)会致 AlreadyExist,先停掉
+        let _ = std::process::Command::new("logman")
+            .args(["stop", "Pulse-PerProc-Net", "-ets"])
+            .creation_flags(0x0800_0000)
+            .output();
         match UserTrace::new()
             .named(String::from("Pulse-PerProc-Net"))
             .enable(provider)

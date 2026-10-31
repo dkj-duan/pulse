@@ -430,7 +430,12 @@ fn run(app: tauri::AppHandle) {
                 .sample_interval
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        crate::nettrace::tick(&app, interval_ms.max(250));
+        if crate::nettrace::active() {
+            crate::nettrace::tick(&app, interval_ms.max(250));
+        } else {
+            // 非管理员:TCP 连接字节统计差值(仅 TCP 流量)
+            crate::tcpspeed::tick(&app, interval_ms.max(250));
+        }
 
         // 告警评估
         crate::alerts::evaluate(&app, &sample);
