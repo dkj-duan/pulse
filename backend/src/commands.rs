@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 use sysinfo::{Pid, System};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -301,6 +302,39 @@ pub fn set_startup_enabled(source: String, name: String, enabled: bool) -> Resul
 #[tauri::command]
 pub fn get_netstat_connections() -> Vec<ConnInfo> {
     crate::netstat::get_connections()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleConfig {
+    pub interval_ms: u32,
+}
+
+#[tauri::command]
+pub fn get_sample_config(app: AppHandle) -> SampleConfig {
+    let state = app.state::<AppState>();
+    SampleConfig {
+        interval_ms: state
+            .sample_interval
+            .load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+#[tauri::command]
+pub fn set_sample_interval(app: AppHandle, interval_ms: u32) -> Result<u32, String> {
+    let ms = interval_ms.clamp(250, 10_000);
+    let state = app.state::<AppState>();
+    state.sample_interval.store(ms, Ordering::Relaxed);
+    // 持久化到数据目录 pulse-config.json
+    let dir = crate::resolve_data_dir(&app);
+    let file = dir.join("pulse-config.json");
+    let mut v: serde_json::Value = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v["sampleIntervalMs"] = serde_json::json!(ms);
+    std::fs::write(&file, v.to_string()).map_err(|e| format!("写入配置失败：{e}"))?;
+    Ok(ms)
 }
 
 #[tauri::command]

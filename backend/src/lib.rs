@@ -9,6 +9,7 @@ mod startup;
 mod winlist;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -31,6 +32,8 @@ pub struct AppState {
     pub alert_cooldowns: Mutex<HashMap<String, Instant>>,
     /// 分钟级历史数据库（打开失败时为 None，历史功能自动降级）
     pub history_db: Mutex<Option<HistoryDb>>,
+    /// 采样间隔（毫秒，低功耗模式可调），下限 250
+    pub sample_interval: AtomicU32,
 }
 
 impl AppState {
@@ -43,6 +46,7 @@ impl AppState {
             cpu_high_since: Mutex::new(None),
             alert_cooldowns: Mutex::new(HashMap::new()),
             history_db: Mutex::new(None),
+            sample_interval: AtomicU32::new(1000),
         }
     }
 }
@@ -92,6 +96,34 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    use tauri_plugin_global_shortcut::ShortcutState;
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    match shortcut.to_string().as_str() {
+                        // Ctrl+Alt+P：显示 / 隐藏主窗口
+                        "ctrl+alt+p" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let visible = win.is_visible().unwrap_or(false);
+                                if visible && win.is_focused().unwrap_or(false) {
+                                    let _ = win.hide();
+                                } else {
+                                    let _ = win.show();
+                                    let _ = win.unminimize();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                        }
+                        // Ctrl+Alt+W：显示 / 隐藏悬浮窗
+                        "ctrl+alt+w" => toggle_widget(app),
+                        _ => {}
+                    }
+                })
+                .build(),
+        )
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::get_latest,
@@ -118,12 +150,34 @@ pub fn run() {
             commands::get_refresh_rate,
             commands::get_data_dir,
             commands::set_data_dir,
+            commands::get_sample_config,
+            commands::set_sample_interval,
             icons::get_icons
         ])
         .setup(|app| {
             // 打开历史数据库（支持自定义数据存储位置）
             let data_dir = resolve_data_dir(app.handle());
             let _ = std::fs::create_dir_all(&data_dir);
+
+            // 采样间隔：pulse-config.json 覆盖默认 1s
+            if let Ok(txt) = std::fs::read_to_string(data_dir.join("pulse-config.json")) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if let Some(ms) = v.get("sampleIntervalMs").and_then(|x| x.as_u64()) {
+                        let ms = (ms as u32).clamp(250, 10_000);
+                        app.state::<AppState>()
+                            .sample_interval
+                            .store(ms, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            // 全局快捷键（冲突时忽略，不影响其余功能）
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt as _;
+                let gs = app.global_shortcut();
+                let _ = gs.register("ctrl+alt+p");
+                let _ = gs.register("ctrl+alt+w");
+            }
             if let Ok(db) = HistoryDb::open(&data_dir.join("pulse-history.db")) {
                 *app.state::<AppState>()
                     .history_db

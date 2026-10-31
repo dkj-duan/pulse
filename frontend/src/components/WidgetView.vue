@@ -367,6 +367,20 @@ const rows = computed<Row[]>(() => {
       case "procs":
         out.push({ key, label: "进程", value: String(s?.procCount ?? 0) });
         break;
+      case "battery": {
+        const bat = s?.battery;
+        if (bat) {
+          out.push({
+            key,
+            label: "电池",
+            value: `${bat.percent}% · ${bat.acOnline ? "充电" : "电池"}`,
+            color: bat.acOnline ? undefined : pctColor(bat.percent),
+          });
+        } else {
+          out.push({ key, label: "电池", value: "—" });
+        }
+        break;
+      }
     }
   }
   return out;

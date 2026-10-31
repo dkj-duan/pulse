@@ -7,6 +7,32 @@ import { DEFAULT_ALERT_CONFIG, loadAlertConfig, loadWidgetCfg, saveAlertConfig, 
 import { setMode, theme, type ThemeMode } from "../theme";
 import Seg from "./Seg.vue";
 
+/* 采样频率（低功耗模式） */
+const SAMPLE_OPTIONS = [
+  { value: 1000, label: "标准 1s" },
+  { value: 2000, label: "省电 2s" },
+  { value: 5000, label: "极省 5s" },
+];
+const sampleMs = ref(1000);
+
+async function loadSampleConfig(): Promise<void> {
+  try {
+    const cfg = await invoke<{ intervalMs: number }>("get_sample_config");
+    sampleMs.value = cfg.intervalMs;
+  } catch {
+    sampleMs.value = 1000;
+  }
+}
+
+async function onSampleChange(v: number | string | boolean): Promise<void> {
+  const ms = typeof v === "number" ? v : 1000;
+  try {
+    sampleMs.value = await invoke<number>("set_sample_interval", { intervalMs: ms });
+  } catch {
+    /* 设置失败保持原值 */
+  }
+}
+
 const autostart = ref(false);
 const dataDir = ref({ current: "", default: "" });
 const dataMessage = ref("");
@@ -33,6 +59,7 @@ const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
 ];
 
 onMounted(async () => {
+  void loadSampleConfig();
   try {
     autostart.value = await invoke<boolean>("get_autostart");
   } catch {
@@ -229,6 +256,25 @@ function updateAlert(): void {
           </button>
         </div>
         <div v-if="message" class="message">{{ message }}</div>
+      </div>
+      <div class="panel">
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">采样频率</div>
+            <div class="row-desc">「省电」降低采样与刷新频率，笔记本用电池时更凉更省</div>
+          </div>
+          <Seg
+            :model-value="sampleMs"
+            :options="SAMPLE_OPTIONS"
+            @update:model-value="onSampleChange"
+          />
+        </div>
+        <div class="row row-sep">
+          <div class="row-text">
+            <div class="row-title">全局快捷键</div>
+            <div class="row-desc">Ctrl+Alt+P 显示 / 隐藏主窗口 · Ctrl+Alt+W 显示 / 隐藏悬浮窗（系统级生效）</div>
+          </div>
+        </div>
       </div>
       <div class="panel">
         <div class="row">

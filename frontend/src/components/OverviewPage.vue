@@ -246,6 +246,10 @@ const temps = computed(() => store.latest?.temps ?? []);
             <div v-if="gpu" class="fact wide"><span>显卡</span><b :title="gpu.name">{{ gpu.name }}<i class="dim"> · {{ fmtBytes(gpu.memTotal) }} 显存</i></b></div>
             <div class="fact"><span>运行时间</span><b>{{ fmtUptime(store.latest?.uptimeSecs ?? 0) }}</b></div>
             <div class="fact"><span>进程数</span><b class="mono">{{ store.latest?.procCount ?? "—" }}</b></div>
+            <div v-if="store.latest?.battery" class="fact">
+              <span>电池</span>
+              <b class="mono">{{ store.latest.battery.percent }}% · {{ store.latest.battery.acOnline ? "电源已接通" : "使用电池" }}</b>
+            </div>
           </div>
         </section>
       </div>

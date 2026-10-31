@@ -44,6 +44,7 @@ export interface Sample {
   nets: NetSample[];
   gpu: GpuSample | null;
   temps: TempSample[];
+  battery?: { percent: number; acOnline: boolean } | null;
   uptimeSecs: number;
   procCount: number;
 }

@@ -18,6 +18,7 @@ export const WIDGET_ITEMS: { key: string; label: string }[] = [
   { key: "hz", label: "刷新率" },
   { key: "uptime", label: "运行时间" },
   { key: "procs", label: "进程数" },
+  { key: "battery", label: "电池" },
 ];
 
 const DEFAULT_WIDGET_ITEMS = ["cpu", "mem", "gpu", "net"];

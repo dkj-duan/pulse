@@ -53,6 +53,37 @@ pub struct TempSample {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BatterySample {
+    pub percent: u8,
+    pub ac_online: bool,
+}
+
+/// Windows 电源状态（无电池返回 None）
+#[cfg(windows)]
+fn read_battery() -> Option<BatterySample> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    unsafe {
+        if GetSystemPowerStatus(&mut st) == 0 {
+            return None;
+        }
+    }
+    // BatteryFlag 第 7 位 = 无系统电池
+    if st.BatteryFlag & 128 != 0 || st.BatteryLifePercent == 255 {
+        return None;
+    }
+    Some(BatterySample {
+        percent: st.BatteryLifePercent,
+        ac_online: st.ACLineStatus == 1,
+    })
+}
+#[cfg(not(windows))]
+fn read_battery() -> Option<BatterySample> {
+    None
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Sample {
     pub ts: u64,
     pub cpu_total: f32,
@@ -69,6 +100,7 @@ pub struct Sample {
     pub nets: Vec<NetSample>,
     pub gpu: Option<GpuSample>,
     pub temps: Vec<TempSample>,
+    pub battery: Option<BatterySample>,
     pub uptime_secs: u64,
     pub proc_count: usize,
 }
@@ -117,6 +149,7 @@ impl Sample {
         comps: &Components,
         gpu: Option<GpuSample>,
         swap: Option<(u64, u64)>,
+        battery: Option<BatterySample>,
     ) -> Self {
         let cpus = sys.cpus();
         let cpu_cores: Vec<f32> = cpus.iter().map(|c| c.cpu_usage()).collect();
@@ -192,6 +225,7 @@ impl Sample {
             nets,
             gpu,
             temps,
+            battery,
             uptime_secs: System::uptime(),
             proc_count: sys.processes().len(),
         }
@@ -370,7 +404,7 @@ fn run(app: tauri::AppHandle) {
             #[cfg(not(windows))]
             let swap: Option<(u64, u64)> = None;
 
-            let sample = Sample::collect(&sys_guard, &disks, &nets, &comps, gpu, swap);
+            let sample = Sample::collect(&sys_guard, &disks, &nets, &comps, gpu, swap, read_battery());
 
             *state
                 .latest
@@ -406,6 +440,13 @@ fn run(app: tauri::AppHandle) {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(1000));
+        // 采样间隔可调（低功耗模式），下限 250ms
+        let interval = {
+            let state = app.state::<AppState>();
+            state
+                .sample_interval
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        std::thread::sleep(Duration::from_millis(interval.max(250) as u64));
     }
 }
