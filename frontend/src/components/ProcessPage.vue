@@ -531,7 +531,7 @@ async function kill(pid: number): Promise<void> {
                   draggable="false"
                 />
                 <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
-                <span class="proc-name" :class="{ strong: row.isApp || row.childCount > 0 }">{{ row.p.name }}</span>
+                <span class="proc-name" :class="{ strong: row.isApp || row.childCount > 0 }">{{ (row.isApp && row.p.display) || row.p.name }}</span>
                 <span v-if="suspended.has(row.p.pid)" class="paused-tag">{{ t("common.paused") }}</span>
                 <span v-if="row.isApp && row.groupSize > 1" class="child-count">({{ row.groupSize }})</span>
               </div>
