@@ -1,10 +1,10 @@
 {
-  "version": "0.2.0",
+  "version": "0.1.1",
   "notes": "见发布说明",
   "platforms": {
     "windows-x86_64": {
-      "signature": "在此粘贴 Pulse_0.2.0_x64-setup.exe 的 .sig 文件内容",
-      "url": "https://your-server/pulse/Pulse_0.2.0_x64-setup.exe"
+      "signature": "在此粘贴 Pulse_0.1.1_x64-setup.exe 的 .sig 文件内容",
+      "url": "https://your-server/pulse/Pulse_0.1.1_x64-setup.exe"
     }
   }
 }

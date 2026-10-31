@@ -6,6 +6,7 @@ import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import { currentMonitor, cursorPosition } from "@tauri-apps/api/window";
 import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { initStore, loadWidgetCfg, store, type WidgetCfg } from "../store";
+import type { Sample } from "../types";
 import { isDark } from "../theme";
 import { fmtBytes, fmtSpeed, fmtUptime, pctColor } from "../utils";
 import { t } from "../i18n";
@@ -33,19 +34,38 @@ const widgetZoom = computed(() => {
   return f === 1 ? undefined : f;
 });
 
-/* CPU 迷你趋势线:最近 60 个采样点 */
-const sparkPoints = computed(() => {
+/* 迷你趋势线:最近 60 个采样点(CPU 蓝 / GPU 绿) */
+function sparkLine(sel: (s: Sample) => number): string {
   const pts = store.history.slice(-60);
   if (pts.length < 2) return "";
   const stepX = 120 / (pts.length - 1);
   return pts
-    .map((s, i) => `${(i * stepX).toFixed(1)},${(22 - (s.cpuTotal / 100) * 20 - 1).toFixed(1)}`)
+    .map((s, i) => `${(i * stepX).toFixed(1)},${(22 - (sel(s) / 100) * 20 - 1).toFixed(1)}`)
     .join(" ");
-});
+}
+
+const sparkPoints = computed(() => sparkLine((s) => s.cpuTotal));
+const gpuSparkPoints = computed(() => sparkLine((s) => s.gpu?.util ?? 0));
 
 /* ══ 一键收起：胶囊模式 ══ */
 const collapsed = ref(localStorage.getItem("pulse-widget-collapsed") === "1");
-const miniValue = computed(() => `${(store.latest?.cpuTotal ?? 0).toFixed(0)}%`);
+/* 胶囊双通道:CPU / GPU 各占一格,曲线 + 当前值 */
+function capLine(sel: (s: Sample) => number): string {
+  const pts = store.history.slice(-40);
+  if (pts.length < 2) return "";
+  const stepX = 100 / (pts.length - 1);
+  return pts
+    .map((s, i) => `${(i * stepX).toFixed(1)},${(16 - (sel(s) / 100) * 14 - 1).toFixed(1)}`)
+    .join(" ");
+}
+const capCpuPoints = computed(() => capLine((s) => s.cpuTotal));
+const capGpuPoints = computed(() => capLine((s) => s.gpu?.util ?? 0));
+const capCpuVal = computed(() => `${(store.latest?.cpuTotal ?? 0).toFixed(0)}%`);
+const capGpuVal = computed(() => {
+  const u = store.latest?.gpu?.util;
+  return u != null ? `${u}%` : "—";
+});
+const hasGpu = computed(() => !!store.latest?.gpu);
 
 function toggleCollapse(): void {
   collapsed.value = !collapsed.value;
@@ -83,12 +103,14 @@ async function loadHz(): Promise<void> {
 }
 
 function applySize(): void {
+  // 字号缩放下内容按 zoom 放大,窗口要同步放大,否则右侧被裁
+  const f = Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1));
   if (collapsed.value) {
-    win.setSize(new LogicalSize(148, 36)).catch(() => {});
+    win.setSize(new LogicalSize(Math.round(208 * f), Math.round(70 * f))).catch(() => {});
     return;
   }
-  const h = Math.max(64, 42 + cfg.value.items.length * 22);
-  win.setSize(new LogicalSize(252, h)).catch(() => {});
+  const h = Math.round(Math.max(64, 42 + cfg.value.items.length * 22) * f);
+  win.setSize(new LogicalSize(Math.round(252 * f), h)).catch(() => {});
 }
 
 function loadCfgAndRestore(): void {
@@ -385,7 +407,7 @@ const rows = computed<Row[]>(() => {
         });
         break;
       case "uptime":
-        out.push({ key, label: t("w.item.uptimeShort"), value: fmtUptime(s?.uptimeSecs ?? 0) });
+        out.push({ key, label: t("w.item.uptime"), value: fmtUptime(s?.uptimeSecs ?? 0) });
         break;
       case "procs":
         out.push({ key, label: t("w.item.procs"), value: String(s?.procCount ?? 0) });
@@ -432,7 +454,6 @@ const memText = computed(() => {
       <span class="w-brand" :title="memText">
         <i class="w-dot"></i>PULSE
       </span>
-      <b v-if="collapsed" class="w-mini">{{ miniValue }}</b>
       <span class="w-actions">
         <button class="w-btn" :title="collapsed ? t('w.expand') : t('w.collapse')" @click.stop="toggleCollapse">
           <svg viewBox="0 0 12 12" :class="{ flip: collapsed }">
@@ -447,12 +468,32 @@ const memText = computed(() => {
       </span>
     </div>
 
+    <div v-if="collapsed" class="w-caps">
+      <div class="w-cap">
+        <span class="w-cap-head"><i>CPU</i><b>{{ capCpuVal }}</b></span>
+        <svg viewBox="0 0 100 18" preserveAspectRatio="none">
+          <polyline :points="capCpuPoints" fill="none" stroke="var(--wt-accent)" stroke-width="1.3" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <div v-if="hasGpu" class="w-cap">
+        <span class="w-cap-head"><i>GPU</i><b>{{ capGpuVal }}</b></span>
+        <svg viewBox="0 0 100 18" preserveAspectRatio="none">
+          <polyline :points="capGpuPoints" fill="none" stroke="var(--wt-accent-2)" stroke-width="1.3" stroke-linejoin="round" />
+        </svg>
+      </div>
+    </div>
+
     <div v-if="!collapsed" class="w-rows">
       <div v-for="r in rows" :key="r.key" class="w-row" :title="`${r.label}: ${r.value}`">
         <span class="w-label">{{ r.label }}</span>
         <div v-if="r.key === 'cpu' && cfg.showSpark" class="w-spark">
           <svg viewBox="0 0 120 24" preserveAspectRatio="none">
             <polyline :points="sparkPoints" fill="none" stroke="var(--wt-accent)" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div v-else-if="r.key === 'gpu' && cfg.showSpark && gpuSparkPoints" class="w-spark">
+          <svg viewBox="0 0 120 24" preserveAspectRatio="none">
+            <polyline :points="gpuSparkPoints" fill="none" stroke="var(--wt-accent-2)" stroke-width="1.4" stroke-linejoin="round" />
           </svg>
         </div>
         <div v-else-if="r.bar != null" class="w-bar">
@@ -474,6 +515,7 @@ const memText = computed(() => {
   --wt-line: rgba(255, 255, 255, 0.1);
   --wt-track: rgba(255, 255, 255, 0.09);
   --wt-accent: #4da3ff;
+  --wt-accent-2: #3ecf8e;
   width: 100vw;
   height: 100vh;
   box-sizing: border-box;
@@ -503,6 +545,7 @@ const memText = computed(() => {
   --wt-line: rgba(0, 0, 0, 0.09);
   --wt-track: rgba(0, 0, 0, 0.07);
   --wt-accent: #1c6fd6;
+  --wt-accent-2: #0e9f6e;
   background: rgba(255, 255, 255, 0.86);
   box-shadow: 0 10px 32px rgba(30, 32, 36, 0.18);
 }
@@ -535,13 +578,55 @@ const memText = computed(() => {
   right: 3px;
 }
 .widget[data-hidden] .w-head,
-.widget[data-hidden] .w-rows {
+.widget[data-hidden] .w-rows,
+.widget[data-hidden] .w-caps {
   opacity: 0;
 }
 
-/* 收起为胶囊：只留头部 */
+/* 收起为胶囊:头部 + CPU/GPU 双通道迷你曲线 */
 .widget[data-collapsed] {
-  gap: 0;
+  gap: 4px;
+}
+.w-caps {
+  display: flex;
+  gap: 6px;
+  min-height: 0;
+}
+.w-cap {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--wt-line);
+  border-radius: 6px;
+  background: var(--wt-track);
+  padding: 3px 6px 4px;
+}
+.w-cap-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+}
+.w-cap-head i {
+  font-style: normal;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  color: var(--wt-text-3);
+}
+.w-cap-head b {
+  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--wt-text-1);
+}
+.w-cap svg {
+  display: block;
+  width: 100%;
+  height: 16px;
 }
 
 .w-head {
@@ -678,7 +763,7 @@ const memText = computed(() => {
   font-weight: 600;
   font-size: 11.5px;
   white-space: nowrap;
-  max-width: 150px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
