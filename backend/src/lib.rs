@@ -103,6 +103,7 @@ pub fn run() {
             commands::set_alert_config,
             commands::get_history_range,
             commands::get_history_summary,
+            commands::export_history_csv,
             commands::get_startup_items,
             commands::set_startup_enabled,
             commands::get_netstat_connections,

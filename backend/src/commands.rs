@@ -231,6 +231,23 @@ pub fn get_history_summary(state: State<'_, AppState>, start_ms: i64) -> History
 }
 
 #[tauri::command]
+pub fn export_history_csv(
+    state: State<'_, AppState>,
+    path: String,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<u32, String> {
+    let guard = state
+        .history_db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_ref() {
+        Some(db) => db.export_csv(std::path::Path::new(&path), start_ms, end_ms),
+        None => Err("历史数据库未就绪".into()),
+    }
+}
+
+#[tauri::command]
 pub fn get_startup_items() -> Vec<StartupItem> {
     crate::startup::get_startup_items()
 }

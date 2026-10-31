@@ -163,6 +163,40 @@ impl HistoryDb {
             minutes: 0,
         })
     }
+
+    /// 导出区间数据为 CSV（UTF-8 带 BOM，Excel 可直接打开），返回行数
+    pub fn export_csv(&self, path: &Path, start_ms: i64, end_ms: i64) -> Result<u32, String> {
+        use chrono::Local;
+
+        let rows = self.range(start_ms, end_ms);
+        let mut out = String::with_capacity(rows.len() * 96 + 160);
+        out.push_str(
+            "\u{FEFF}时间,CPU均值(%),CPU峰值(%),内存均值(%),内存峰值(%),GPU均值(%),\
+             下行速率(B/s),上行速率(B/s),下行流量(B),上行流量(B),磁盘读(B/s),磁盘写(B/s)\n",
+        );
+        for s in &rows {
+            let time = chrono::DateTime::from_timestamp_millis(s.ts)
+                .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| s.ts.to_string());
+            out.push_str(&format!(
+                "{},{:.1},{:.1},{:.1},{:.1},{},{:.0},{:.0},{},{},{:.0},{:.0}\n",
+                time,
+                s.cpu_avg,
+                s.cpu_max,
+                s.mem_avg,
+                s.mem_max,
+                s.gpu_avg.map(|g| format!("{g:.1}")).unwrap_or_default(),
+                s.net_rx_avg,
+                s.net_tx_avg,
+                s.net_rx_bytes,
+                s.net_tx_bytes,
+                s.disk_r_avg,
+                s.disk_w_avg
+            ));
+        }
+        std::fs::write(path, out).map_err(|e| format!("写入文件失败：{e}"))?;
+        Ok(rows.len() as u32)
+    }
 }
 
 pub fn now_ms() -> i64 {

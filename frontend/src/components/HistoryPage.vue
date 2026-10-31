@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
 import type { HistorySummary, MinuteStat } from "../types";
 import { makeLineOption } from "../charts";
 import { palette } from "../theme";
@@ -19,6 +20,43 @@ const range = ref<RangeKey>("24h");
 const stats = ref<MinuteStat[]>([]);
 const summary = ref<HistorySummary | null>(null);
 let timer: ReturnType<typeof setInterval> | null = null;
+
+/* 导出当前区间为 CSV */
+const exporting = ref(false);
+const exportLabel = ref("导出 CSV");
+const exportHint = ref("");
+
+async function exportCsv(): Promise<void> {
+  if (exporting.value) return;
+  exporting.value = true;
+  exportLabel.value = "导出中…";
+  try {
+    const path = await save({
+      title: "导出历史数据",
+      defaultPath: `Pulse历史数据_${range.value}_${new Date().toLocaleDateString("sv-SE")}.csv`,
+      filters: [{ name: "CSV 表格", extensions: ["csv"] }],
+    });
+    if (!path) return;
+    const hours = RANGES.find((r) => r.key === range.value)?.hours ?? 24;
+    const end = Date.now();
+    const n = await invoke<number>("export_history_csv", {
+      path,
+      startMs: end - hours * 3_600_000,
+      endMs: end,
+    });
+    exportHint.value = "";
+    exportLabel.value = `已导出 ${n} 条`;
+  } catch (e) {
+    exportLabel.value = "导出失败";
+    exportHint.value = String(e);
+  } finally {
+    exporting.value = false;
+    setTimeout(() => {
+      exportLabel.value = "导出 CSV";
+      exportHint.value = "";
+    }, 4500);
+  }
+}
 
 async function refresh(): Promise<void> {
   if (typeof document !== "undefined" && document.hidden) return;
@@ -134,6 +172,14 @@ const netOption = computed(() =>
       <h1>历史</h1>
       <span class="t-sub">分钟级采样 · 本地 SQLite · 应用未运行时段没有数据</span>
       <div class="t-right">
+        <button
+          class="btn"
+          :disabled="exporting"
+          :title="exportHint || '导出当前区间的分钟数据'"
+          @click="exportCsv"
+        >
+          {{ exportLabel }}
+        </button>
         <Seg v-model="range" :options="rangeOptions" />
       </div>
     </header>
