@@ -29,10 +29,7 @@ const widgetBg = computed(() => {
     ? `rgba(21, 24, 29, ${o.toFixed(2)})`
     : `rgba(255, 255, 255, ${Math.min(1, o + 0.08).toFixed(2)})`;
 });
-const widgetZoom = computed(() => {
-  const f = Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1));
-  return f === 1 ? undefined : f;
-});
+const widgetZoom = computed(() => Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1)));
 
 /* 迷你趋势线:最近 60 个采样点(CPU 蓝 / GPU 绿) */
 function sparkLine(sel: (s: Sample) => number): string {
@@ -106,7 +103,7 @@ function applySize(): void {
   // 字号缩放下内容按 zoom 放大,窗口要同步放大,否则右侧被裁
   const f = Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1));
   if (collapsed.value) {
-    win.setSize(new LogicalSize(Math.round(208 * f), Math.round(70 * f))).catch(() => {});
+    win.setSize(new LogicalSize(Math.round(208 * f), Math.round(84 * f))).catch(() => {});
     return;
   }
   const h = Math.round(Math.max(64, 42 + cfg.value.items.length * 22) * f);
@@ -441,7 +438,7 @@ const memText = computed(() => {
 <template>
   <div
     class="widget"
-    :style="{ background: widgetBg, zoom: widgetZoom }"
+    :style="{ background: widgetBg, zoom: widgetZoom, '--wt-zoom': String(widgetZoom) }"
     v-widget-drag
     :data-dock="dock !== 'none' ? dock : undefined"
     :data-hidden="docked || undefined"
@@ -516,8 +513,9 @@ const memText = computed(() => {
   --wt-track: rgba(255, 255, 255, 0.09);
   --wt-accent: #4da3ff;
   --wt-accent-2: #3ecf8e;
-  width: 100vw;
-  height: 100vh;
+  /* zoom 会把整个盒子放大,根盒子反向除回去:窗口多大,盒子就恰好多大 */
+  width: calc(100vw / var(--wt-zoom, 1));
+  height: calc(100vh / var(--wt-zoom, 1));
   box-sizing: border-box;
   /* 覆盖在桌面上的小仪器：半透明玻璃底，压得住任何壁纸 */
   background: rgba(21, 24, 29, 0.82);
