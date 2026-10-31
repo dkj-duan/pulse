@@ -432,14 +432,17 @@ const bgRows = computed<Row[]>(() => {
 const searchRows = computed<Row[]>(() => {
   const q = search.value.trim().toLowerCase();
   if (!q) return [];
-  const portPids = connPorts.value.get(Number(q));
+  // 纯数字 = PID 或端口「精确」匹配;否则按进程名子串匹配
+  const isNumeric = /^\d+$/.test(q);
+  const qNum = isNumeric ? Number(q) : 0;
+  const portPids = isNumeric ? connPorts.value.get(qNum) : undefined;
   return procs.value
-    .filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        String(p.pid).includes(q) ||
-        (portPids != null && portPids.has(p.pid))
-    )
+    .filter((p) => {
+      if (isNumeric) {
+        return p.pid === qNum || (portPids != null && portPids.has(qNum));
+      }
+      return p.name.toLowerCase().includes(q);
+    })
     .map((p) => ({
       p,
       depth: 0,
@@ -511,7 +514,7 @@ async function kill(pid: number): Promise<void> {
     <section v-if="!searching || searchRows.length > 0" class="group-card">
       <div class="group-head">
         <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" /><path d="M9 21 h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></svg>
-        <span class="g-title">{{ searching ? t("common.search") : t("proc.apps") }}</span>
+        <span class="g-title">{{ searching ? t("proc.searchResults") : t("proc.apps") }}</span>
         <span class="g-count">{{ searching ? rows.length : appRows.length }}</span>
       </div>
       <table>
@@ -637,7 +640,7 @@ async function kill(pid: number): Promise<void> {
       <div v-if="bgRows.length > 400" class="more">{{ t("proc.more") }}</div>
     </section>
 
-    <section class="group-card">
+    <section v-if="bgVisible" class="group-card">
       <div class="group-head">
         <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="3" y="13" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
         <span class="g-title">{{ t("proc.windows") }}</span>
