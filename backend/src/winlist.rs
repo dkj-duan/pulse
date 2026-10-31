@@ -73,6 +73,7 @@ pub fn app_windows() -> AppWindows {
     unsafe {
         EnumWindows(Some(callback), &mut out as *mut AppWindows as LPARAM);
     }
+    eprintln!("[winlist] 枚举: {} 个应用窗口 / {} 个标题", out.pids.len(), out.titles.len());
     out
 }
 

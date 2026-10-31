@@ -148,6 +148,8 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
             }
         })
         .collect();
+    let app_count = list.iter().filter(|p| p.has_window).count();
+    eprintln!("[get_processes] 总 {} 个进程,{} 个有窗口(枚举 {} 个)", list.len(), app_count, window_pids.len());
     let desc = desc.unwrap_or(true);
     match sort_by.as_str() {
         "mem" => list.sort_by(|a, b| b.mem.cmp(&a.mem)),

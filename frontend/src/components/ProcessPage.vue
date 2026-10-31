@@ -214,39 +214,23 @@ const tree = computed(() => {
   return { byid, kids, agg };
 });
 
-/* ---------------- 应用 = 拥有可见窗口、且祖先没有窗口进程的进程 ---------------- */
+/* ---------------- 应用 = 拥有可见顶层窗口的进程(任务管理器同规则,不看祖先) ---------------- */
 
-const appRoots = computed<ProcInfo[]>(() => {
-  const { byid } = tree.value;
-  const win = new Set(procs.value.filter((p) => p.hasWindow).map((p) => p.pid));
-  const roots: ProcInfo[] = [];
-  for (const p of procs.value) {
-    if (!win.has(p.pid)) continue;
-    let cur = p.parentPid;
-    let ancestorIsApp = false;
-    const seen = new Set<number>();
-    while (cur != null && byid.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      if (win.has(cur)) {
-        ancestorIsApp = true;
-        break;
-      }
-      cur = byid.get(cur)!.parentPid;
-    }
-    if (!ancestorIsApp) roots.push(p);
-  }
-  return roots;
-});
+const appRoots = computed<ProcInfo[]>(() => procs.value.filter((p) => p.hasWindow));
 
 const appMembers = computed(() => {
   const { kids } = tree.value;
-  const members = new Set<number>();
-  const walk = (pid: number): void => {
-    if (members.has(pid)) return;
-    members.add(pid);
-    for (const c of kids.get(pid) ?? []) walk(c.pid);
-  };
-  for (const root of appRoots.value) walk(root.pid);
+  const members = new Map<number, number>(); // pid -> 所属应用根
+  for (const root of appRoots.value) {
+    const walk = (pid: number): void => {
+      members.set(pid, root.pid);
+      for (const c of kids.get(pid) ?? []) {
+        if (windowSet.value.has(c.pid)) continue; // 独立应用,不并入
+        walk(c.pid);
+      }
+    };
+    walk(root.pid);
+  }
   return members;
 });
 
