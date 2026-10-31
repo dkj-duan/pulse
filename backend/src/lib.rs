@@ -3,6 +3,7 @@ mod commands;
 mod history;
 mod icons;
 mod netstat;
+mod ntutil;
 mod sampler;
 mod startup;
 mod winlist;
@@ -97,6 +98,10 @@ pub fn run() {
             commands::get_history,
             commands::get_processes,
             commands::kill_process,
+            commands::suspend_process,
+            commands::resume_process,
+            commands::kill_process_tree,
+            commands::open_file_location,
             commands::get_system_static,
             commands::set_autostart,
             commands::get_autostart,

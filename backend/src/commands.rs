@@ -150,6 +150,47 @@ pub fn kill_process(state: State<'_, AppState>, pid: u32) -> Result<bool, String
 }
 
 #[tauri::command]
+pub fn suspend_process(pid: u32) -> Result<(), String> {
+    crate::ntutil::suspend_process(pid)
+}
+
+#[tauri::command]
+pub fn resume_process(pid: u32) -> Result<(), String> {
+    crate::ntutil::resume_process(pid)
+}
+
+#[tauri::command]
+pub fn kill_process_tree(pid: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW：避免 taskkill 闪黑框
+    let out = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("启动 taskkill 失败：{e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("结束进程树 {pid} 失败（可能权限不足）"))
+    }
+}
+
+#[tauri::command]
+pub fn open_file_location(path: String) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let p = path.trim();
+    if p.is_empty() {
+        return Err("该进程没有可执行文件路径".into());
+    }
+    // explorer /select 需要未加引号的标志 + 引号路径，用 raw_arg 精确控制
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{p}\""))
+        .spawn()
+        .map_err(|e| format!("打开资源管理器失败：{e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_system_static(state: State<'_, AppState>) -> StaticInfo {
     let sys = state
         .sys

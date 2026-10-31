@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import type { ProcInfo } from "../types";
 import { store } from "../store";
 import { fmtBytes, fmtSpeed, pctColor } from "../utils";
@@ -20,6 +21,60 @@ const sortBy = ref<SortKey>("cpu");
 const search = ref("");
 const confirmPid = ref<number | null>(null);
 const error = ref("");
+/* 已被暂停的进程（NtSuspendProcess，前端记账用于菜单文案与标记） */
+const suspended = ref(new Set<number>());
+
+/* 行右键菜单：打开文件位置 / 暂停恢复 / 结束进程 / 结束进程树 */
+async function showMenu(e: MouseEvent, row: Row): Promise<void> {
+  e.preventDefault();
+  const items = [];
+  if (row.p.path) {
+    items.push(
+      await MenuItem.new({
+        text: "打开文件位置",
+        action: () => {
+          void invoke("open_file_location", { path: row.p.path }).catch((err) => (error.value = String(err)));
+        },
+      })
+    );
+  }
+  const isSus = suspended.value.has(row.p.pid);
+  items.push(
+    await MenuItem.new({
+      text: isSus ? "恢复进程" : "暂停进程",
+      action: () => {
+        void invoke(isSus ? "resume_process" : "suspend_process", { pid: row.p.pid })
+          .then(() => {
+            const next = new Set(suspended.value);
+            if (isSus) next.delete(row.p.pid);
+            else next.add(row.p.pid);
+            suspended.value = next;
+          })
+          .catch((err) => (error.value = String(err)));
+      },
+    })
+  );
+  items.push(
+    await MenuItem.new({
+      text: "结束进程",
+      action: () => {
+        confirmPid.value = row.p.pid;
+      },
+    })
+  );
+  items.push(
+    await MenuItem.new({
+      text: "结束进程树",
+      action: () => {
+        void invoke("kill_process_tree", { pid: row.p.pid })
+          .then(() => refresh())
+          .catch((err) => (error.value = String(err)));
+      },
+    })
+  );
+  const menu = await Menu.new({ items });
+  void menu.popup();
+}
 const iconCache = reactive(new Map<string, string | null>());
 const expanded = ref(new Set<number>());
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -358,6 +413,7 @@ async function kill(pid: number): Promise<void> {
             v-for="row in visibleRows"
             :key="row.p.pid"
             :class="{ danger: confirmPid === row.p.pid, app: row.isApp }"
+            @contextmenu="showMenu($event, row)"
           >
             <td class="name" :title="row.p.path ?? row.p.name">
               <div class="name-cell" :style="{ marginLeft: `${row.depth * 20}px` }">
@@ -376,6 +432,7 @@ async function kill(pid: number): Promise<void> {
                 />
                 <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
                 <span class="proc-name" :class="{ strong: row.isApp || row.childCount > 0 }">{{ row.p.name }}</span>
+                <span v-if="suspended.has(row.p.pid)" class="paused-tag">已暂停</span>
                 <span v-if="row.isApp && row.groupSize > 1" class="child-count">({{ row.groupSize }})</span>
               </div>
             </td>
@@ -418,6 +475,7 @@ async function kill(pid: number): Promise<void> {
             v-for="row in bgRows.slice(0, 400)"
             :key="row.p.pid"
             :class="{ danger: confirmPid === row.p.pid }"
+            @contextmenu="showMenu($event, row)"
           >
             <td class="name" :title="row.p.path ?? row.p.name">
               <div class="name-cell" :style="{ marginLeft: `${row.depth * 20}px` }">
@@ -436,6 +494,7 @@ async function kill(pid: number): Promise<void> {
                 />
                 <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
                 <span class="proc-name" :class="{ strong: row.childCount > 0 }">{{ row.p.name }}</span>
+                <span v-if="suspended.has(row.p.pid)" class="paused-tag">已暂停</span>
                 <span v-if="row.childCount" class="child-count">({{ row.childCount }})</span>
               </div>
             </td>
@@ -624,6 +683,14 @@ td.name {
 .child-count {
   color: var(--text-3);
   font-size: 10.5px;
+}
+.paused-tag {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  color: var(--orange);
+  border: 1px solid color-mix(in srgb, var(--orange) 45%, transparent);
+  border-radius: 3px;
+  padding: 0.5px 5px;
 }
 .num,
 th.num {
