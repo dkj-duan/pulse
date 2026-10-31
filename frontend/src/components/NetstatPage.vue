@@ -9,6 +9,52 @@ const procMap = ref(new Map<number, ProcInfo>());
 const iconMap = ref(new Map<string, string | null>());
 const search = ref("");
 const establishedOnly = ref(false);
+const viewMode = ref<"list" | "grouped">("list");
+
+interface ProcGroup {
+  pid: number;
+  name: string;
+  total: number;
+  tcp: number;
+  udp: number;
+  established: number;
+  remotes: number;
+}
+
+const grouped = computed<ProcGroup[]>(() => {
+  const map = new Map<number, ProcGroup>();
+  const remotesBy = new Map<number, Set<string>>();
+  for (const c of conns.value) {
+    let g = map.get(c.pid);
+    if (!g) {
+      g = {
+        pid: c.pid,
+        name: procName(c.pid),
+        total: 0,
+        tcp: 0,
+        udp: 0,
+        established: 0,
+        remotes: 0,
+      };
+      map.set(c.pid, g);
+      remotesBy.set(c.pid, new Set());
+    }
+    g.total += 1;
+    if (c.protocol.startsWith("TCP")) g.tcp += 1;
+    else g.udp += 1;
+    if (c.state === "ESTABLISHED") g.established += 1;
+    if (c.remote) remotesBy.get(c.pid)!.add(c.remote);
+  }
+  for (const [pid, set] of remotesBy) {
+    const g = map.get(pid);
+    if (g) g.remotes = set.size;
+  }
+  return [...map.values()];
+});
+
+const groupedSorted = computed(() =>
+  [...grouped.value].sort((a, b) => b.total - a.total).slice(0, 200)
+);
 let timer: ReturnType<typeof setInterval> | null = null;
 
 async function loadProcs(): Promise<void> {
@@ -104,11 +150,21 @@ function stateColor(state: string): string {
       <div class="t-right">
         <input v-model="search" class="search" type="text" placeholder="搜索 IP / 端口 / 进程 / 状态…" />
         <Seg
-          v-model="establishedOnly"
+          :model-value="viewMode === 'grouped' ? 'grouped' : establishedOnly ? 'established' : 'all'"
           :options="[
-            { value: false, label: '全部' },
-            { value: true, label: '仅已建立' },
+            { value: 'all', label: '全部' },
+            { value: 'established', label: '仅已建立' },
+            { value: 'grouped', label: '按进程' },
           ]"
+          @update:model-value="
+            (v) => {
+              if (v === 'grouped') viewMode = 'grouped';
+              else {
+                viewMode = 'list';
+                establishedOnly = v === 'established';
+              }
+            }
+          "
         />
       </div>
     </header>
@@ -123,7 +179,36 @@ function stateColor(state: string): string {
         <span class="g-title">连接</span>
         <span class="g-count mono">{{ conns.length }}</span>
       </div>
-      <table>
+      <table v-if="viewMode === 'grouped'">
+        <thead>
+          <tr>
+            <th>进程</th>
+            <th class="num">连接数</th>
+            <th class="num">TCP</th>
+            <th class="num">UDP</th>
+            <th class="num">已建立</th>
+            <th class="num">对端数</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="g in groupedSorted" :key="g.pid" @click="search = g.name" title="点击按该进程筛选">
+            <td class="name">
+              <img v-if="procIcon(g.pid)" class="proc-icon" :src="procIcon(g.pid) ?? ''" alt="" draggable="false" />
+              <span v-else class="proc-icon placeholder">{{ (g.name[0] ?? "?").toUpperCase() }}</span>
+              {{ g.name }}
+            </td>
+            <td class="num mono strong-num">{{ g.total }}</td>
+            <td class="num mono">{{ g.tcp }}</td>
+            <td class="num mono">{{ g.udp }}</td>
+            <td class="num mono">{{ g.established || "—" }}</td>
+            <td class="num mono">{{ g.remotes || "—" }}</td>
+          </tr>
+          <tr v-if="groupedSorted.length === 0">
+            <td colspan="6" class="none">没有匹配的连接</td>
+          </tr>
+        </tbody>
+      </table>
+      <table v-else>
         <thead>
           <tr>
             <th>进程</th>
@@ -157,7 +242,7 @@ function stateColor(state: string): string {
         </tbody>
       </table>
     </div>
-    <div v-if="rows.length > 400" class="more">仅显示前 400 条，请用搜索缩小范围</div>
+    <div v-if="viewMode === 'list' && rows.length > 400" class="more">仅显示前 400 条，请用搜索缩小范围</div>
     </div>
   </div>
 </template>
@@ -307,6 +392,13 @@ td.name {
 th.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+.strong-num {
+  font-weight: 600;
+  color: var(--text-1);
+}
+tbody tr.cursor {
+  cursor: default;
 }
 .none {
   text-align: center;
