@@ -107,6 +107,8 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    // 内存口径对齐任务管理器(专用工作集);查询失败回退 sysinfo 的 RSS
+    let pws = crate::ntutil::private_working_sets();
     let mut list: Vec<ProcInfo> = sys
         .processes()
         .iter()
@@ -121,7 +123,7 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
                 parent_pid: p.parent().map(|x| x.as_u32()),
                 name: p.name().to_string_lossy().into_owned(),
                 cpu: p.cpu_usage() / ncpu,
-                mem: p.memory(),
+                mem: pws.get(&pid.as_u32()).copied().unwrap_or_else(|| p.memory()),
                 path: p.exe().map(|e| e.to_string_lossy().into_owned()),
                 disk_read: io.read_bytes,
                 disk_write: io.written_bytes,

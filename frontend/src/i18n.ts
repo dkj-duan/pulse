@@ -98,6 +98,7 @@ const zh: Record<string, string> = {
   "proc.col.disk": "磁盘",
   "proc.col.net": "网络",
   "proc.none": "没有匹配的进程",
+  "proc.windows": "Windows 进程",
   "proc.noneBg": "没有后台进程",
   "proc.more": "后台进程过多，仅显示前 400 个",
   // 服务
@@ -387,6 +388,7 @@ const en: Record<string, string> = {
   "proc.col.disk": "Disk",
   "proc.col.net": "Net",
   "proc.none": "No matching processes",
+  "proc.windows": "Windows processes",
   "proc.noneBg": "No background processes",
   "proc.more": "Too many background processes, showing first 400",
   "svc.title": "Services",

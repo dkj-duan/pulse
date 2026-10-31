@@ -11,12 +11,23 @@ pub fn visible_window_pids() -> std::collections::HashSet<u32> {
 
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let set = &mut *(lparam as *mut HashSet<u32>);
-        // 只统计可见且有标题的顶层窗口
+        // 可见 + 有标题 + 未被 DWM 遮蔽(挂起的 UWP 宿主窗口是 cloaked 状态,
+        // 与任务管理器的「应用」判定对齐)
         if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != 0 {
-                set.insert(pid);
+            use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+            let mut cloaked: u32 = 0;
+            let hr = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if hr != 0 || cloaked == 0 {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid != 0 {
+                    set.insert(pid);
+                }
             }
         }
         1
