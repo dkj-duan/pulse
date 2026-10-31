@@ -161,6 +161,9 @@ watch(procs, (list) => {
 
 /* ---------------- 树结构 + 子树聚合（原始值） ---------------- */
 
+/* 有可见窗口的进程 = 独立应用(任务管理器同规则,不看祖先) */
+const windowSet = computed(() => new Set(procs.value.filter((p) => p.hasWindow).map((p) => p.pid)));
+
 const tree = computed(() => {
   const byid = new Map<number, ProcInfo>();
   for (const p of procs.value) byid.set(p.pid, p);
@@ -336,6 +339,7 @@ const appRows = computed<Row[]>(() => {
     if (expanded.value.has(root.pid)) {
       const walk = (pid: number, depth: number): void => {
         for (const c of kids.get(pid) ?? []) {
+          if (windowSet.value.has(c.pid)) continue; // 独立应用有自己的分组
           rows.push({
             p: c,
             depth,
@@ -353,10 +357,50 @@ const appRows = computed<Row[]>(() => {
   return rows;
 });
 
+/* Windows 自身的系统进程(任务管理器单列一组) */
+const WINDOWS_PROCS = new Set([
+  "system",
+  "system idle process",
+  "memory compression",
+  "registry",
+  "secure system",
+  "smss.exe",
+  "csrss.exe",
+  "wininit.exe",
+  "winlogon.exe",
+  "services.exe",
+  "lsass.exe",
+  "lsaiso.exe",
+  "svchost.exe",
+  "dwm.exe",
+  "fontdrvhost.exe",
+  "sihost.exe",
+  "ctfmon.exe",
+]);
+
+const windowsRows = computed<Row[]>(() => {
+  const members = appMembers.value;
+  const list = procs.value.filter(
+    (p) => !members.has(p.pid) && WINDOWS_PROCS.has(p.name.toLowerCase())
+  );
+  const rows: Row[] = list.map((p) => ({
+    p,
+    depth: 0,
+    childCount: (tree.value.kids.get(p.pid) ?? []).length,
+    isApp: false,
+    groupSize: 1,
+    display: ownVals(p),
+  }));
+  rows.sort((a, b) => sortValOf(b.display) - sortValOf(a.display));
+  return rows;
+});
+
 const bgRows = computed<Row[]>(() => {
   const { kids } = tree.value;
   const members = appMembers.value;
-  const inBg = procs.value.filter((p) => !members.has(p.pid));
+  const inBg = procs.value.filter(
+    (p) => !members.has(p.pid) && !WINDOWS_PROCS.has(p.name.toLowerCase())
+  );
   const bgSet = new Set(inBg.map((p) => p.pid));
   const roots = inBg.filter((p) => p.parentPid == null || !bgSet.has(p.parentPid));
   const sorter = (a: ProcInfo, b: ProcInfo): number =>
@@ -574,6 +618,65 @@ async function kill(pid: number): Promise<void> {
       </table>
       <div v-if="bgRows.length === 0" class="none">{{ t("proc.noneBg") }}</div>
       <div v-if="bgRows.length > 400" class="more">{{ t("proc.more") }}</div>
+    </section>
+
+    <section class="group-card">
+      <div class="group-head">
+        <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="3" y="13" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
+        <span class="g-title">{{ t("proc.windows") }}</span>
+        <span class="g-count">{{ windowsRows.length }}</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>{{ t("common.name") }}</th>
+            <th class="num">CPU</th>
+            <th class="num">{{ t("proc.col.mem") }}</th>
+            <th class="num">{{ t("proc.col.disk") }}</th>
+            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
+            <th class="op"></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="row in windowsRows.slice(0, 400)"
+            :key="row.p.pid"
+            :class="{ danger: confirmPid === row.p.pid }"
+            @contextmenu="showMenu($event, row)"
+          >
+            <td class="name" :title="row.p.path ?? row.p.name">
+              <div class="name-cell">
+                <span class="caret-space"></span>
+                <img
+                  v-if="row.p.path && iconCache.get(row.p.path)"
+                  class="proc-icon"
+                  :src="iconCache.get(row.p.path) ?? ''"
+                  alt=""
+                  draggable="false"
+                />
+                <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
+                <span class="proc-name">{{ row.p.name }}</span>
+              </div>
+            </td>
+            <td class="num">
+              <span class="val mono" :style="{ color: pctColor(row.display.cpu) }">{{ row.display.cpu.toFixed(1) }}</span>
+            </td>
+            <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
+            <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
+            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
+            <td class="op">
+              <template v-if="confirmPid === row.p.pid">
+                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
+                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
+              </template>
+              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
+            </td>
+          </tr>
+          <tr v-if="windowsRows.length === 0">
+            <td colspan="6" class="none">{{ t("proc.noneBg") }}</td>
+          </tr>
+        </tbody>
+      </table>
     </section>
     </div>
   </div>
