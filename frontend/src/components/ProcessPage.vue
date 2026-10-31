@@ -439,7 +439,8 @@ const searchRows = computed<Row[]>(() => {
   return procs.value
     .filter((p) => {
       if (isNumeric) {
-        return p.pid === qNum || (portPids != null && portPids.has(qNum));
+        // 命中:PID 恰好等于查询值,或该进程占用了查询的端口
+        return p.pid === qNum || (portPids != null && portPids.has(p.pid));
       }
       return p.name.toLowerCase().includes(q);
     })
