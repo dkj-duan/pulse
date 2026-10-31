@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { HistorySummary, MinuteStat } from "../types";
 import { makeLineOption } from "../charts";
 import { palette } from "../theme";
 import { fmtBytes, fmtSpeed } from "../utils";
+import { t } from "../i18n";
 import LineChart from "./LineChart.vue";
 import Seg from "./Seg.vue";
 import TrafficCard from "./TrafficCard.vue";
@@ -15,7 +16,9 @@ const RANGES: { key: RangeKey; label: string; hours: number }[] = [
   { key: "24h", label: "24 小时", hours: 24 },
   { key: "7d", label: "7 天", hours: 168 },
 ];
-const rangeOptions = RANGES.map((r) => ({ value: r.key, label: r.label }));
+const rangeOptions = computed(() =>
+  RANGES.map((r) => ({ value: r.key, label: t(`hist.range.${r.key}`) }))
+);
 const range = ref<RangeKey>("24h");
 const stats = ref<MinuteStat[]>([]);
 const summary = ref<HistorySummary | null>(null);
@@ -23,13 +26,14 @@ let timer: ReturnType<typeof setInterval> | null = null;
 
 /* 导出当前区间为 CSV */
 const exporting = ref(false);
-const exportLabel = ref("导出 CSV");
+const exportLabel = ref("");
+watchEffect(() => { if (!exporting.value && exportLabel.value === "") exportLabel.value = t("hist.export"); });
 const exportHint = ref("");
 
 async function exportCsv(): Promise<void> {
   if (exporting.value) return;
   exporting.value = true;
-  exportLabel.value = "导出中…";
+  exportLabel.value = t("hist.exporting");
   try {
     const path = await save({
       title: "导出历史数据",
@@ -45,9 +49,9 @@ async function exportCsv(): Promise<void> {
       endMs: end,
     });
     exportHint.value = "";
-    exportLabel.value = `已导出 ${n} 条`;
+    exportLabel.value = t("hist.exported", { n });
   } catch (e) {
-    exportLabel.value = "导出失败";
+    exportLabel.value = t("hist.exportFail");
     exportHint.value = String(e);
   } finally {
     exporting.value = false;
@@ -86,12 +90,12 @@ onBeforeUnmount(() => {
 watch(range, refresh);
 
 const statRows = computed(() => [
-  { label: "平均 CPU", val: `${(summary.value?.avgCpu ?? 0).toFixed(1)}%` },
-  { label: "CPU 峰值", val: `${(summary.value?.maxCpu ?? 0).toFixed(1)}%` },
-  { label: "平均内存", val: `${(summary.value?.avgMem ?? 0).toFixed(1)}%` },
-  { label: "内存峰值", val: `${(summary.value?.maxMem ?? 0).toFixed(1)}%` },
-  { label: "下载总量", val: fmtBytes(summary.value?.rxTotal ?? 0) },
-  { label: "上传总量", val: fmtBytes(summary.value?.txTotal ?? 0) },
+  { label: t("hist.stat.avgCpu"), val: `${(summary.value?.avgCpu ?? 0).toFixed(1)}%` },
+  { label: t("hist.stat.maxCpu"), val: `${(summary.value?.maxCpu ?? 0).toFixed(1)}%` },
+  { label: t("hist.stat.avgMem"), val: `${(summary.value?.avgMem ?? 0).toFixed(1)}%` },
+  { label: t("hist.stat.maxMem"), val: `${(summary.value?.maxMem ?? 0).toFixed(1)}%` },
+  { label: t("hist.stat.rx"), val: fmtBytes(summary.value?.rxTotal ?? 0) },
+  { label: t("hist.stat.tx"), val: fmtBytes(summary.value?.txTotal ?? 0) },
 ]);
 
 /* 历史图低频刷新（60s），入场与更新动画安全（每秒图必须保持关闭） */
@@ -99,13 +103,13 @@ const cpuOption = computed(() =>
   makeLineOption(
     [
       {
-        name: "CPU 均值",
+        name: t("hist.legend.cpuAvg"),
         color: palette.value.blue,
         area: true,
         data: stats.value.map((s) => [s.ts, Math.round(s.cpuAvg * 10) / 10] as [number, number]),
       },
       {
-        name: "CPU 峰值",
+        name: t("hist.legend.cpuMax"),
         color: palette.value.orange,
         dashed: true,
         data: stats.value.map((s) => [s.ts, Math.round(s.cpuMax * 10) / 10] as [number, number]),
@@ -119,7 +123,7 @@ const memOption = computed(() =>
   makeLineOption(
     [
       {
-        name: "内存使用率",
+        name: t("hist.legend.mem"),
         color: palette.value.green,
         area: true,
         data: stats.value.map((s) => [s.ts, Math.round(s.memAvg * 10) / 10] as [number, number]),
@@ -134,7 +138,7 @@ const gpuOption = computed(() =>
   makeLineOption(
     [
       {
-        name: "GPU 利用率",
+        name: t("hist.legend.gpu"),
         color: palette.value.teal,
         area: true,
         data: stats.value
@@ -150,12 +154,12 @@ const netOption = computed(() =>
   makeLineOption(
     [
       {
-        name: "下载",
+        name: t("hist.legend.down"),
         color: palette.value.green,
         data: stats.value.map((s) => [s.ts, Math.round(s.netRxAvg)] as [number, number]),
       },
       {
-        name: "上传",
+        name: t("hist.legend.up"),
         color: palette.value.blue,
         dashed: true,
         data: stats.value.map((s) => [s.ts, Math.round(s.netTxAvg)] as [number, number]),
@@ -169,16 +173,16 @@ const netOption = computed(() =>
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>历史</h1>
-      <span class="t-sub">分钟级采样 · 本地 SQLite · 应用未运行时段没有数据</span>
+      <h1>{{ t("hist.title") }}</h1>
+      <span class="t-sub">{{ t("hist.sub") }}</span>
       <div class="t-right">
         <button
           class="btn"
           :disabled="exporting"
-          :title="exportHint || '导出当前区间的分钟数据'"
+          :title="exportHint || t('hist.exportTip')"
           @click="exportCsv"
         >
-          {{ exportLabel }}
+          {{ exportLabel || t("hist.export") }}
         </button>
         <Seg v-model="range" :options="rangeOptions" />
       </div>
@@ -200,22 +204,22 @@ const netOption = computed(() =>
       </div>
 
       <section class="card">
-        <div class="card-head"><h3>CPU</h3></div>
+        <div class="card-head"><h3>{{ t("hist.card.cpu") }}</h3></div>
         <LineChart :option="cpuOption" height="190px" />
       </section>
 
       <section class="card">
-        <div class="card-head"><h3>内存</h3></div>
+        <div class="card-head"><h3>{{ t("hist.card.mem") }}</h3></div>
         <LineChart :option="memOption" height="170px" />
       </section>
 
       <section v-if="hasGpu" class="card">
-        <div class="card-head"><h3>GPU</h3></div>
+        <div class="card-head"><h3>{{ t("hist.card.gpu") }}</h3></div>
         <LineChart :option="gpuOption" height="150px" />
       </section>
 
       <section class="card">
-        <div class="card-head"><h3>网络</h3></div>
+        <div class="card-head"><h3>{{ t("hist.card.net") }}</h3></div>
         <LineChart :option="netOption" height="170px" />
       </section>
     </div>

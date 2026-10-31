@@ -5,6 +5,7 @@ import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import type { ProcInfo } from "../types";
 import { store } from "../store";
 import { fmtBytes, fmtSpeed, pctColor } from "../utils";
+import { t } from "../i18n";
 import Seg from "./Seg.vue";
 
 type SortKey = "cpu" | "mem" | "disk" | "net";
@@ -15,7 +16,7 @@ const SORTS: { key: SortKey; label: string }[] = [
   { key: "disk", label: "磁盘" },
   { key: "net", label: "网络" },
 ];
-const sortOptions = SORTS.map((s) => ({ value: s.key, label: s.label }));
+const sortOptions = computed(() => SORTS.map((s) => ({ value: s.key, label: t(`proc.sort.${s.key}`) })));
 
 /* ETW 每进程网速:仅管理员身份运行时可用 */
 const netAvail = ref(false);
@@ -42,7 +43,7 @@ async function showMenu(e: MouseEvent, row: Row): Promise<void> {
   if (row.p.path) {
     items.push(
       await MenuItem.new({
-        text: "打开文件位置",
+        text: t("common.openLocation"),
         action: () => {
           void invoke("open_file_location", { path: row.p.path }).catch((err) => (error.value = String(err)));
         },
@@ -52,7 +53,7 @@ async function showMenu(e: MouseEvent, row: Row): Promise<void> {
   const isSus = suspended.value.has(row.p.pid);
   items.push(
     await MenuItem.new({
-      text: isSus ? "恢复进程" : "暂停进程",
+      text: isSus ? t("common.resume") : t("common.pause"),
       action: () => {
         void invoke(isSus ? "resume_process" : "suspend_process", { pid: row.p.pid })
           .then(() => {
@@ -67,7 +68,7 @@ async function showMenu(e: MouseEvent, row: Row): Promise<void> {
   );
   items.push(
     await MenuItem.new({
-      text: "结束进程",
+      text: t("common.kill"),
       action: () => {
         confirmPid.value = row.p.pid;
       },
@@ -75,7 +76,7 @@ async function showMenu(e: MouseEvent, row: Row): Promise<void> {
   );
   items.push(
     await MenuItem.new({
-      text: "结束进程树",
+      text: t("common.killTree"),
       action: () => {
         void invoke("kill_process_tree", { pid: row.p.pid })
           .then(() => refresh())
@@ -436,9 +437,9 @@ async function kill(pid: number): Promise<void> {
   <div class="page rise">
     <header class="toolbar">
       <h1>进程</h1>
-      <span class="t-sub">{{ procs.length }} 个进程 · {{ appRows.length }} 个应用 · 点击 ▸ 展开<span v-if="!netAvail"> · 每进程网速需以管理员身份运行</span></span>
+      <span class="t-sub">{{ procs.length }} · {{ appRows.length }} {{ t("common.app") }}<span v-if="!netAvail"> · {{ t("proc.netHint") }}</span></span>
       <div class="t-right">
-        <input v-model="search" class="search" type="text" placeholder="搜索进程名或 PID…" />
+        <input v-model="search" class="search" type="text" :placeholder="t('proc.search')" />
         <Seg v-model="sortBy" :options="sortOptions" />
       </div>
     </header>
@@ -449,17 +450,17 @@ async function kill(pid: number): Promise<void> {
     <section v-if="!searching || searchRows.length > 0" class="group-card">
       <div class="group-head">
         <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" /><path d="M9 21 h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></svg>
-        <span class="g-title">{{ searching ? "搜索结果" : "应用" }}</span>
+        <span class="g-title">{{ searching ? t("common.search") : t("proc.apps") }}</span>
         <span class="g-count">{{ searching ? rows.length : appRows.length }}</span>
       </div>
       <table>
         <thead>
           <tr>
-            <th>名称</th>
+            <th>{{ t("common.name") }}</th>
             <th class="num" :title="`总 CPU ${totals.cpu.toFixed(1)}%`">CPU</th>
-            <th class="num" :title="`已用 ${fmtBytes(totals.mem)}`">内存</th>
-            <th class="num" :title="`全盘 ${fmtSpeed(totals.disk)}`">磁盘</th>
-            <th v-if="netAvail" class="num">网络</th>
+            <th class="num" :title="`已用 ${fmtBytes(totals.mem)}`">{{ t("proc.col.mem") }}</th>
+            <th class="num" :title="`全盘 ${fmtSpeed(totals.disk)}`">{{ t("proc.col.disk") }}</th>
+            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -487,7 +488,7 @@ async function kill(pid: number): Promise<void> {
                 />
                 <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
                 <span class="proc-name" :class="{ strong: row.isApp || row.childCount > 0 }">{{ row.p.name }}</span>
-                <span v-if="suspended.has(row.p.pid)" class="paused-tag">已暂停</span>
+                <span v-if="suspended.has(row.p.pid)" class="paused-tag">{{ t("common.paused") }}</span>
                 <span v-if="row.isApp && row.groupSize > 1" class="child-count">({{ row.groupSize }})</span>
               </div>
             </td>
@@ -499,31 +500,31 @@ async function kill(pid: number): Promise<void> {
             <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
-                <button class="btn danger" @click="kill(row.p.pid)">确认结束</button>
-                <button class="btn" @click="confirmPid = null">取消</button>
+                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
+                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
               </template>
-              <button v-else class="btn" @click="confirmPid = row.p.pid">结束</button>
+              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
             </td>
           </tr>
         </TransitionGroup>
       </table>
-      <div v-if="visibleRows.length === 0" class="none">没有匹配的进程</div>
+      <div v-if="visibleRows.length === 0" class="none">{{ t("proc.none") }}</div>
     </section>
 
     <section v-if="bgVisible" class="group-card">
       <div class="group-head">
         <svg viewBox="0 0 24 24" class="g-icon"><path d="M12 3 v4 M12 17 v4 M3 12 h4 M17 12 h4 M5.6 5.6 l2.8 2.8 M15.6 15.6 l2.8 2.8 M18.4 5.6 l-2.8 2.8 M8.4 15.6 l-2.8 2.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
-        <span class="g-title">后台进程</span>
+        <span class="g-title">{{ t("common.background") }}</span>
         <span class="g-count">{{ bgRows.length }}</span>
       </div>
       <table>
         <thead>
           <tr>
-            <th>名称</th>
+            <th>{{ t("common.name") }}</th>
             <th class="num">CPU</th>
-            <th class="num">内存</th>
-            <th class="num">磁盘</th>
-            <th v-if="netAvail" class="num">网络</th>
+            <th class="num">{{ t("proc.col.mem") }}</th>
+            <th class="num">{{ t("proc.col.disk") }}</th>
+            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -551,7 +552,7 @@ async function kill(pid: number): Promise<void> {
                 />
                 <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
                 <span class="proc-name" :class="{ strong: row.childCount > 0 }">{{ row.p.name }}</span>
-                <span v-if="suspended.has(row.p.pid)" class="paused-tag">已暂停</span>
+                <span v-if="suspended.has(row.p.pid)" class="paused-tag">{{ t("common.paused") }}</span>
                 <span v-if="row.childCount" class="child-count">({{ row.childCount }})</span>
               </div>
             </td>
@@ -563,16 +564,16 @@ async function kill(pid: number): Promise<void> {
             <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
-                <button class="btn danger" @click="kill(row.p.pid)">确认结束</button>
-                <button class="btn" @click="confirmPid = null">取消</button>
+                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
+                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
               </template>
-              <button v-else class="btn" @click="confirmPid = row.p.pid">结束</button>
+              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
             </td>
           </tr>
         </TransitionGroup>
       </table>
-      <div v-if="bgRows.length === 0" class="none">没有后台进程</div>
-      <div v-if="bgRows.length > 400" class="more">后台进程过多，仅显示前 400 个</div>
+      <div v-if="bgRows.length === 0" class="none">{{ t("proc.noneBg") }}</div>
+      <div v-if="bgRows.length > 400" class="more">{{ t("proc.more") }}</div>
     </section>
     </div>
   </div>

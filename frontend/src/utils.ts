@@ -1,3 +1,5 @@
+import { i18n } from "./i18n";
+
 const SPEED_UNITS = ["B/s", "KB/s", "MB/s", "GB/s"];
 const SIZE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
@@ -25,6 +27,11 @@ export function fmtUptime(secs: number): string {
   const d = Math.floor(secs / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);
+  if (i18n.locale === "en") {
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m`;
+  }
   if (d > 0) return `${d} 天 ${h} 小时 ${m} 分`;
   if (h > 0) return `${h} 小时 ${m} 分`;
   return `${m} 分钟`;

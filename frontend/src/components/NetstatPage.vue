@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { ConnInfo, ProcInfo } from "../types";
+import { t } from "../i18n";
 import Seg from "./Seg.vue";
 
 const conns = ref<ConnInfo[]>([]);
@@ -145,10 +146,10 @@ function stateColor(state: string): string {
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>网络连接</h1>
-      <span class="t-sub">{{ establishedCount }} 个已建立 · 每 3 秒刷新</span>
+      <h1>{{ t("net.title") }}</h1>
+      <span class="t-sub">{{ t("net.establishedOf", { n: establishedCount }) }}</span>
       <div class="t-right">
-        <input v-model="search" class="search" type="text" placeholder="搜索 IP / 端口 / 进程 / 状态…" />
+        <input v-model="search" class="search" type="text" :placeholder="t('net.search')" />
         <Seg
           :model-value="viewMode === 'grouped' ? 'grouped' : establishedOnly ? 'established' : 'all'"
           :options="[
@@ -176,22 +177,22 @@ function stateColor(state: string): string {
           <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7" />
           <path d="M3 12 h18 M12 3 c2.8 3.2 2.8 14.8 0 18 c-2.8 -3.2 -2.8 -14.8 0 -18" fill="none" stroke="currentColor" stroke-width="1.7" />
         </svg>
-        <span class="g-title">连接</span>
+        <span class="g-title">{{ t("net.group") }}</span>
         <span class="g-count mono">{{ conns.length }}</span>
       </div>
       <table v-if="viewMode === 'grouped'">
         <thead>
           <tr>
-            <th>进程</th>
-            <th class="num">连接数</th>
-            <th class="num">TCP</th>
-            <th class="num">UDP</th>
-            <th class="num">已建立</th>
-            <th class="num">对端数</th>
+            <th>{{ t("net.col.proc") }}</th>
+            <th class="num">{{ t("net.col.conns") }}</th>
+            <th class="num">{{ t("net.col.tcp") }}</th>
+            <th class="num">{{ t("net.col.udp") }}</th>
+            <th class="num">{{ t("net.col.est") }}</th>
+            <th class="num">{{ t("net.col.peers") }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="g in groupedSorted" :key="g.pid" @click="search = g.name" title="点击按该进程筛选">
+          <tr v-for="g in groupedSorted" :key="g.pid" @click="search = g.name" :title="t('net.clickFilter')">
             <td class="name">
               <img v-if="procIcon(g.pid)" class="proc-icon" :src="procIcon(g.pid) ?? ''" alt="" draggable="false" />
               <span v-else class="proc-icon placeholder">{{ (g.name[0] ?? "?").toUpperCase() }}</span>
@@ -204,19 +205,19 @@ function stateColor(state: string): string {
             <td class="num mono">{{ g.remotes || "—" }}</td>
           </tr>
           <tr v-if="groupedSorted.length === 0">
-            <td colspan="6" class="none">没有匹配的连接</td>
+            <td colspan="6" class="none">{{ t("net.none") }}</td>
           </tr>
         </tbody>
       </table>
       <table v-else>
         <thead>
           <tr>
-            <th>进程</th>
-            <th class="num">PID</th>
-            <th>协议</th>
-            <th>本地地址</th>
-            <th>远程地址</th>
-            <th>状态</th>
+            <th>{{ t("net.col.proc") }}</th>
+            <th class="num">{{ t("net.col.pid") }}</th>
+            <th>{{ t("net.col.proto") }}</th>
+            <th>{{ t("net.col.local") }}</th>
+            <th>{{ t("net.col.remote") }}</th>
+            <th>{{ t("net.col.state") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -237,12 +238,12 @@ function stateColor(state: string): string {
             </td>
           </tr>
           <tr v-if="rows.length === 0">
-            <td colspan="6" class="none">没有匹配的连接</td>
+            <td colspan="6" class="none">{{ t("net.none") }}</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <div v-if="viewMode === 'list' && rows.length > 400" class="more">仅显示前 400 条，请用搜索缩小范围</div>
+    <div v-if="viewMode === 'list' && rows.length > 400" class="more">{{ t("net.more") }}</div>
     </div>
   </div>
 </template>

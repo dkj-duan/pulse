@@ -6,6 +6,7 @@ import { store } from "../store";
 import { makeLineOption } from "../charts";
 import { palette } from "../theme";
 import { fmtBytes, fmtMhz, fmtSpeed, fmtUptime, pctColor } from "../utils";
+import { t } from "../i18n";
 import LineChart from "./LineChart.vue";
 import Seg from "./Seg.vue";
 
@@ -14,7 +15,9 @@ const RANGES = [
   { points: 600, label: "10 分钟" },
   { points: 3600, label: "1 小时" },
 ];
-const rangeOptions = RANGES.map((r) => ({ value: r.points, label: r.label }));
+const rangeOptions = computed(() =>
+  RANGES.map((r) => ({ value: r.points, label: t(`ov.range.${r.points}`) }))
+);
 const range = ref<number>(60);
 
 const staticInfo = ref<StaticInfo | null>(null);
@@ -107,13 +110,13 @@ const temps = computed(() => store.latest?.temps ?? []);
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>概览</h1>
+      <h1>{{ t("ov.title") }}</h1>
       <span class="t-sub">
-        {{ staticInfo ? `${staticInfo.cpuBrand} · ${staticInfo.logicalCores} 线程` : "系统实时监控" }}
+        {{ staticInfo ? `${staticInfo.cpuBrand} · ${staticInfo.logicalCores} ${t("ov.threads")}` : t("ov.title") }}
       </span>
       <div class="t-right">
         <span class="live" :class="{ on: store.live }">
-          <i class="dot"></i>{{ store.live ? "实时" : "连接中" }}
+          <i class="dot"></i>{{ store.live ? t("ov.live") : t("ov.connecting") }}
         </span>
         <Seg v-model="range" :options="rangeOptions" />
       </div>
@@ -147,23 +150,23 @@ const temps = computed(() => store.latest?.temps ?? []);
         <!-- 内存 -->
         <section class="card s4">
           <div class="p-head">
-            <h3>内存</h3>
+            <h3>{{ t("ov.mem") }}</h3>
             <span class="p-val mono" :style="{ color: pctColor(memPct) }">{{ memPct.toFixed(1) }}%</span>
           </div>
           <div class="mem-bar">
             <div class="mem-bar-fill" :style="{ width: `${memPct}%`, background: pctColor(memPct) }"></div>
           </div>
           <div class="facts">
-            <div class="fact"><span>已用</span><b class="mono">{{ fmtBytes(store.latest?.memUsed ?? 0) }}</b></div>
-            <div class="fact"><span>总量</span><b class="mono">{{ fmtBytes(store.latest?.memTotal ?? 0) }}</b></div>
-            <div class="fact"><span>提交内存</span><b class="mono">{{ swapText }}</b></div>
+            <div class="fact"><span>{{ t("ov.memUsed") }}</span><b class="mono">{{ fmtBytes(store.latest?.memUsed ?? 0) }}</b></div>
+            <div class="fact"><span>{{ t("ov.memTotal") }}</span><b class="mono">{{ fmtBytes(store.latest?.memTotal ?? 0) }}</b></div>
+            <div class="fact"><span>{{ t("ov.commit") }}</span><b class="mono">{{ swapText }}</b></div>
           </div>
         </section>
 
         <!-- GPU -->
         <section class="card s4">
           <div class="p-head">
-            <h3>GPU</h3>
+            <h3>{{ t("ov.gpu") }}</h3>
             <span v-if="gpu" class="p-val mono" :style="{ color: pctColor(gpu.util) }">{{ gpu.util }}%</span>
           </div>
           <template v-if="gpu">
@@ -176,39 +179,39 @@ const temps = computed(() => store.latest?.temps ?? []);
               <span class="vram-text mono">{{ fmtBytes(gpu.memUsed) }} / {{ fmtBytes(gpu.memTotal) }}</span>
             </div>
             <div class="facts cols">
-              <div class="fact"><span>温度</span><b class="mono" :style="{ color: pctColor(gpu.temp) }">{{ gpu.temp }}°C</b></div>
-              <div class="fact"><span>功耗</span><b class="mono">{{ gpu.powerWatts.toFixed(1) }} W</b></div>
+              <div class="fact"><span>{{ t("ov.temp") }}</span><b class="mono" :style="{ color: pctColor(gpu.temp) }">{{ gpu.temp }}°C</b></div>
+              <div class="fact"><span>{{ t("ov.power") }}</span><b class="mono">{{ gpu.powerWatts.toFixed(1) }} W</b></div>
             </div>
           </template>
           <div v-else class="empty-hint">
-            未检测到 NVIDIA GPU 数据。<br />
-            <small>GPU 监控依赖 NVIDIA 驱动的 NVML 接口</small>
+            {{ t("ov.gpuMissing") }}<br />
+            <small>{{ t("ov.gpuMissingHint") }}</small>
           </div>
         </section>
 
         <!-- 网络 -->
         <section class="card s4">
           <div class="p-head">
-            <h3>网络</h3>
+            <h3>{{ t("ov.net") }}</h3>
             <span class="p-val mono">
-              <em class="c-green">↓ {{ fmtSpeed(mainNet?.rxBps ?? 0) }}</em>
-              <em class="c-blue">↑ {{ fmtSpeed(mainNet?.txBps ?? 0) }}</em>
+              <em class="c-green">{{ t("ov.netDown") }} {{ fmtSpeed(mainNet?.rxBps ?? 0) }}</em>
+              <em class="c-blue">{{ t("ov.netUp") }} {{ fmtSpeed(mainNet?.txBps ?? 0) }}</em>
             </span>
           </div>
-          <p class="p-sub" :title="nets.map((n) => n.name).join('\n')">{{ mainNet?.name ?? "无活动网卡" }}</p>
+          <p class="p-sub" :title="nets.map((n) => n.name).join('\n')">{{ mainNet?.name ?? t("ov.noAdapter") }}</p>
           <LineChart :option="netOption" height="96px" />
         </section>
 
         <!-- 磁盘 -->
         <section class="card s4">
           <div class="p-head">
-            <h3>磁盘</h3>
+            <h3>{{ t("ov.disk") }}</h3>
             <span class="p-val mono">
               <em class="c-orange">{{ fmtSpeed(store.latest?.diskReadBps ?? 0) }}</em>
               <em class="c-red">{{ fmtSpeed(store.latest?.diskWriteBps ?? 0) }}</em>
             </span>
           </div>
-          <p class="p-sub">速率 = 进程 IO 聚合口径</p>
+          <p class="p-sub">{{ t("ov.diskNote") }}</p>
           <LineChart :option="diskOption" height="72px" />
           <div class="part-list">
             <div v-for="d in disks" :key="d.mount" class="part">
@@ -227,7 +230,7 @@ const temps = computed(() => store.latest?.temps ?? []);
         <!-- 系统信息 -->
         <section class="card s12">
           <div class="p-head">
-            <h3>系统信息</h3>
+            <h3>{{ t("ov.sysinfo") }}</h3>
             <span v-if="temps.length > 0" class="chip-row">
               <span
                 v-for="t in temps.slice(0, 4)"
@@ -238,17 +241,17 @@ const temps = computed(() => store.latest?.temps ?? []);
             </span>
           </div>
           <div class="sys-grid">
-            <div class="fact"><span>主机名</span><b>{{ staticInfo?.hostName ?? "—" }}</b></div>
-            <div class="fact"><span>操作系统</span><b>{{ staticInfo?.os ?? "—" }}</b></div>
-            <div class="fact"><span>内核版本</span><b class="mono">{{ staticInfo?.kernel ?? "—" }}</b></div>
-            <div class="fact"><span>核心</span><b class="mono">{{ staticInfo ? `${staticInfo.physicalCores || "?"} 核 / ${staticInfo.logicalCores} 线程` : "—" }}</b></div>
-            <div class="fact wide"><span>处理器</span><b :title="staticInfo?.cpuBrand">{{ staticInfo?.cpuBrand ?? "—" }}</b></div>
-            <div v-if="gpu" class="fact wide"><span>显卡</span><b :title="gpu.name">{{ gpu.name }}<i class="dim"> · {{ fmtBytes(gpu.memTotal) }} 显存</i></b></div>
-            <div class="fact"><span>运行时间</span><b>{{ fmtUptime(store.latest?.uptimeSecs ?? 0) }}</b></div>
-            <div class="fact"><span>进程数</span><b class="mono">{{ store.latest?.procCount ?? "—" }}</b></div>
+            <div class="fact"><span>{{ t("ov.hostname") }}</span><b>{{ staticInfo?.hostName ?? "—" }}</b></div>
+            <div class="fact"><span>{{ t("ov.os") }}</span><b>{{ staticInfo?.os ?? "—" }}</b></div>
+            <div class="fact"><span>{{ t("ov.kernel") }}</span><b class="mono">{{ staticInfo?.kernel ?? "—" }}</b></div>
+            <div class="fact"><span>{{ t("ov.cores") }}</span><b class="mono">{{ staticInfo ? `${staticInfo.physicalCores || "?"} 核 / ${staticInfo.logicalCores} 线程` : "—" }}</b></div>
+            <div class="fact wide"><span>{{ t("ov.cpuBrand") }}</span><b :title="staticInfo?.cpuBrand">{{ staticInfo?.cpuBrand ?? "—" }}</b></div>
+            <div v-if="gpu" class="fact wide"><span>{{ t("ov.gpuBrand") }}</span><b :title="gpu.name">{{ gpu.name }}<i class="dim"> · {{ fmtBytes(gpu.memTotal) }} {{ t("ov.vram") }}</i></b></div>
+            <div class="fact"><span>{{ t("common.uptime") }}</span><b>{{ fmtUptime(store.latest?.uptimeSecs ?? 0) }}</b></div>
+            <div class="fact"><span>{{ t("ov.procs") }}</span><b class="mono">{{ store.latest?.procCount ?? "—" }}</b></div>
             <div v-if="store.latest?.battery" class="fact">
               <span>电池</span>
-              <b class="mono">{{ store.latest.battery.percent }}% · {{ store.latest.battery.acOnline ? "电源已接通" : "使用电池" }}</b>
+              <b class="mono">{{ store.latest.battery.percent }}% · {{ store.latest.battery.acOnline ? t("ov.acOn") : t("ov.acOff") }}</b>
             </div>
           </div>
         </section>

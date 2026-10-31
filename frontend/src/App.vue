@@ -10,6 +10,7 @@ import HistoryPage from "./components/HistoryPage.vue";
 import SettingsPage from "./components/SettingsPage.vue";
 import { initStore } from "./store";
 import { setMode, theme } from "./theme";
+import { t } from "./i18n";
 
 type Page = "overview" | "process" | "services" | "netstat" | "startup" | "history" | "settings";
 
@@ -154,7 +155,7 @@ onMounted(() => {
                 stroke-linejoin="round"
               />
             </svg>
-            {{ n.label }}
+            {{ t(`nav.${n.id}`) }}
           </button>
         </nav>
 

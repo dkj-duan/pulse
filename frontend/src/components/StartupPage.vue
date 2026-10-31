@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { StartupItem } from "../types";
+import { t } from "../i18n";
 
 const items = ref<StartupItem[]>([]);
 const search = ref("");
@@ -83,10 +84,10 @@ const filtered = computed(() => {
 });
 
 function sourceLabel(source: string): string {
-  if (source === "HKCU") return "当前用户";
-  if (source === "HKLM") return "所有用户";
-  if (source.startsWith("folder:用户")) return "启动文件夹（用户）";
-  if (source.startsWith("folder:公共")) return "启动文件夹（公共）";
+  if (source === "HKCU") return t("startup.src.hkcu");
+  if (source === "HKLM") return t("startup.src.hklm");
+  if (source.startsWith("folder:用户")) return t("startup.src.folderUser");
+  if (source.startsWith("folder:公共")) return t("startup.src.folderCommon");
   return source;
 }
 </script>
@@ -94,11 +95,11 @@ function sourceLabel(source: string): string {
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>启动项</h1>
-      <span class="t-sub">与任务管理器「启动应用」状态同步 · 来自注册表与启动文件夹</span>
+      <h1>{{ t("startup.title") }}</h1>
+      <span class="t-sub">{{ t("startup.sub") }}</span>
       <div class="t-right">
-        <input v-model="search" class="search" type="text" placeholder="搜索启动项…" />
-        <button class="btn" @click="refresh">刷新</button>
+        <input v-model="search" class="search" type="text" :placeholder="t('startup.search')" />
+        <button class="btn" @click="refresh">{{ t("common.refresh") }}</button>
       </div>
     </header>
 
@@ -110,17 +111,17 @@ function sourceLabel(source: string): string {
         <svg viewBox="0 0 24 24" class="g-icon">
           <path d="M13 2 L4.5 13.5 h5.2 L8.6 22 L19.5 9.5 h-5.4 L15.4 2 Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
         </svg>
-        <span class="g-title">自启动项</span>
+        <span class="g-title">{{ t("startup.group") }}</span>
         <span class="g-count mono">{{ items.length }}</span>
-        <span class="g-sub">开关即时生效</span>
+        <span class="g-sub">{{ t("startup.instant") }}</span>
       </div>
       <table>
         <thead>
           <tr>
-            <th>名称</th>
-            <th>命令 / 路径</th>
-            <th>来源</th>
-            <th class="op">开机启动</th>
+            <th>{{ t("startup.col.name") }}</th>
+            <th>{{ t("startup.col.cmd") }}</th>
+            <th>{{ t("startup.col.src") }}</th>
+            <th class="op">{{ t("startup.col.toggle") }}</th>
           </tr>
         </thead>
         <tbody>
@@ -156,7 +157,7 @@ function sourceLabel(source: string): string {
             </td>
           </tr>
           <tr v-if="filtered.length === 0">
-            <td colspan="4" class="none">没有启动项</td>
+            <td colspan="4" class="none">{{ t("startup.none") }}</td>
           </tr>
         </tbody>
       </table>

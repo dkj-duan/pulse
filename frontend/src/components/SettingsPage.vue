@@ -7,12 +7,18 @@ import type { AlertEntry, StaticInfo } from "../types";
 import { DEFAULT_ALERT_CONFIG, loadAlertConfig, loadWidgetCfg, saveAlertConfig, saveWidgetCfg, WIDGET_ITEMS } from "../store";
 import { setMode, theme, type ThemeMode } from "../theme";
 import Seg from "./Seg.vue";
+import { i18n, setLocale as setUiLocale, t } from "../i18n";
 
 /* 采样频率（低功耗模式） */
-const SAMPLE_OPTIONS = [
-  { value: 1000, label: "标准 1s" },
-  { value: 2000, label: "省电 2s" },
-  { value: 5000, label: "极省 5s" },
+const SAMPLE_OPTIONS = computed(() => [
+  { value: 1000, label: t("set.sample.1s") },
+  { value: 2000, label: t("set.sample.2s") },
+  { value: 5000, label: t("set.sample.5s") },
+]);
+
+const LOCALE_OPTIONS = [
+  { value: "zh", label: "中文" },
+  { value: "en", label: "English" },
 ];
 const sampleMs = ref(1000);
 
@@ -48,7 +54,7 @@ async function toggleClickThrough(): Promise<void> {
     await invoke("set_widget_click_through", { enabled: next });
     clickThrough.value = next;
   } catch (e) {
-    message.value = `设置失败：${String(e)}`;
+    message.value = `${t("set.autostartFail")}${String(e)}`;
     setTimeout(() => (message.value = ""), 3000);
   }
 }
@@ -161,11 +167,11 @@ function fmtLogTime(ts: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
-  { value: "auto", label: "自动" },
-  { value: "light", label: "浅色" },
-  { value: "dark", label: "深色" },
-];
+const THEME_OPTIONS = computed(() => [
+  { value: "auto" as ThemeMode, label: t("set.theme.auto") },
+  { value: "light" as ThemeMode, label: t("set.theme.light") },
+  { value: "dark" as ThemeMode, label: t("set.theme.dark") },
+]);
 
 onMounted(async () => {
   void loadSampleConfig();
@@ -220,9 +226,9 @@ async function toggleAutostart(): Promise<void> {
   try {
     await invoke("set_autostart", { enabled: next });
     autostart.value = next;
-    message.value = next ? "已开启开机自启" : "已关闭开机自启";
+    message.value = next ? t("set.autostartOn") : t("set.autostartOff");
   } catch (e) {
-    message.value = `设置失败：${String(e)}`;
+    message.value = `${t("set.autostartFail")}${String(e)}`;
   }
   setTimeout(() => (message.value = ""), 3000);
 }
@@ -233,7 +239,7 @@ async function toggleWidget(): Promise<void> {
     await invoke("set_widget_visible", { visible: next });
     widgetVisible.value = next;
   } catch (e) {
-    message.value = `设置失败：${String(e)}`;
+    message.value = `${t("set.autostartFail")}${String(e)}`;
     setTimeout(() => (message.value = ""), 3000);
   }
 }
@@ -246,17 +252,17 @@ function updateAlert(): void {
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>设置</h1>
-      <span class="t-sub">外观、悬浮窗、告警与关于</span>
+      <h1>{{ t("set.title") }}</h1>
+      <span class="t-sub">{{ t("set.sub") }}</span>
     </header>
 
     <section class="group">
-      <h3 class="group-title">外观</h3>
+      <h3 class="group-title">{{ t("set.group.appearance") }}</h3>
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">主题</div>
-            <div class="row-desc">「自动」跟随 Windows 的深浅色设置</div>
+            <div class="row-title">{{ t("set.theme") }}</div>
+            <div class="row-desc">{{ t("set.themeDesc") }}</div>
           </div>
           <Seg
             :model-value="theme.mode"
@@ -266,8 +272,15 @@ function updateAlert(): void {
         </div>
         <div class="row row-sep">
           <div class="row-text">
-            <div class="row-title">桌面悬浮小组件</div>
-            <div class="row-desc">桌面常驻半透明小卡片，可拖动、双击打开主窗口；点下方标签自定义显示的指标</div>
+            <div class="row-title">{{ t("set.lang") }}</div>
+            <div class="row-desc">{{ t("set.langDesc") }}</div>
+          </div>
+          <Seg :model-value="i18n.locale" :options="LOCALE_OPTIONS" @update:model-value="(v) => setUiLocale(v === 'en' ? 'en' : 'zh')" />
+        </div>
+        <div class="row row-sep">
+          <div class="row-text">
+            <div class="row-title">{{ t("set.widget") }}</div>
+            <div class="row-desc">{{ t("set.widgetDesc") }}</div>
             <div v-if="widgetVisible" class="widget-items">
               <button
                 v-for="it in WIDGET_ITEMS"
@@ -276,7 +289,7 @@ function updateAlert(): void {
                 :class="{ on: widgetCfg.items.includes(it.key) }"
                 @click="toggleWidgetItem(it.key)"
               >
-                {{ it.label }}
+                {{ t(`w.item.${it.key}`) }}
               </button>
             </div>
             <div v-if="widgetVisible && widgetCfg.items.includes('ping')" class="ping-target">
@@ -290,13 +303,13 @@ function updateAlert(): void {
             </div>
             <div v-if="widgetVisible" class="widget-display">
               <div class="wd-row">
-                <span class="wd-label">CPU 趋势线</span>
+                <span class="wd-label">{{ t("set.spark") }}</span>
                 <button class="switch" :class="{ on: widgetCfg.showSpark }" @click="widgetCfg.showSpark = !widgetCfg.showSpark; saveWidgetDisplay()">
                   <span class="knob"></span>
                 </button>
               </div>
               <div class="wd-row">
-                <span class="wd-label">底色透明度</span>
+                <span class="wd-label">{{ t("set.opacity") }}</span>
                 <input
                   type="range"
                   min="30"
@@ -307,19 +320,19 @@ function updateAlert(): void {
                 <span class="wd-val mono">{{ Math.round((widgetCfg.opacity ?? 0.82) * 100) }}%</span>
               </div>
               <div class="wd-row">
-                <span class="wd-label">界面字号</span>
+                <span class="wd-label">{{ t("set.fontScale") }}</span>
                 <Seg
                   :model-value="widgetCfg.fontScale ?? 1"
                   :options="[
-                    { value: 0.9, label: '小' },
-                    { value: 1, label: '标准' },
-                    { value: 1.15, label: '大' },
+                    { value: 0.9, label: t('set.fontSmall') },
+                    { value: 1, label: t('set.fontStd') },
+                    { value: 1.15, label: t('set.fontBig') },
                   ]"
                   @update:model-value="widgetCfg.fontScale = Number($event); saveWidgetDisplay()"
                 />
               </div>
               <div class="wd-row">
-                <span class="wd-label">鼠标点击穿透</span>
+                <span class="wd-label">{{ t("set.clickThrough") }}</span>
                 <button class="switch" :class="{ on: clickThrough }" @click="toggleClickThrough">
                   <span class="knob"></span>
                 </button>
@@ -334,12 +347,12 @@ function updateAlert(): void {
     </section>
 
     <section class="group">
-      <h3 class="group-title">性能告警</h3>
+      <h3 class="group-title">{{ t("set.group.alerts") }}</h3>
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">启用性能告警</div>
-            <div class="row-desc">满足条件时弹出 Windows 通知，每条规则触发后 5 分钟内不重复提醒</div>
+            <div class="row-title">{{ t("set.alertEnabled") }}</div>
+            <div class="row-desc">{{ t("set.alertEnabledDesc") }}</div>
           </div>
           <button class="switch" :class="{ on: alertCfg.enabled }" @click="alertCfg.enabled = !alertCfg.enabled; updateAlert()">
             <span class="knob"></span>
@@ -348,7 +361,7 @@ function updateAlert(): void {
         <template v-if="alertCfg.enabled">
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">CPU 占用过高</div>
+              <div class="row-title">{{ t("set.rule.cpu") }}</div>
               <div class="rule-inputs">
                 <label>超过 <input v-model.number="alertCfg.cpuPct" type="number" min="1" max="100" @change="updateAlert" /> %，持续
                   <input v-model.number="alertCfg.cpuSecs" type="number" min="1" max="600" @change="updateAlert" /> 秒</label>
@@ -360,7 +373,7 @@ function updateAlert(): void {
           </div>
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">内存使用率过高</div>
+              <div class="row-title">{{ t("set.rule.mem") }}</div>
               <div class="rule-inputs">
                 <label>超过 <input v-model.number="alertCfg.memPct" type="number" min="1" max="100" @change="updateAlert" /> %</label>
               </div>
@@ -371,7 +384,7 @@ function updateAlert(): void {
           </div>
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">磁盘剩余空间不足</div>
+              <div class="row-title">{{ t("set.rule.disk") }}</div>
               <div class="rule-inputs">
                 <label>任一分区剩余少于 <input v-model.number="alertCfg.diskFreeGb" type="number" min="1" max="500" @change="updateAlert" /> GB</label>
               </div>
@@ -382,7 +395,7 @@ function updateAlert(): void {
           </div>
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">GPU 温度过高</div>
+              <div class="row-title">{{ t("set.rule.gpuTemp") }}</div>
               <div class="rule-inputs">
                 <label>超过 <input v-model.number="alertCfg.gpuTemp" type="number" min="40" max="120" @change="updateAlert" /> °C</label>
               </div>
@@ -393,7 +406,7 @@ function updateAlert(): void {
           </div>
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">当日流量超额</div>
+              <div class="row-title">{{ t("set.rule.netDaily") }}</div>
               <div class="rule-inputs">
                 <label>当日累计收发超过 <input v-model.number="alertCfg.netDailyGb" type="number" min="1" max="1000" @change="updateAlert" /> GB</label>
               </div>
@@ -404,7 +417,7 @@ function updateAlert(): void {
           </div>
           <div class="row row-sep">
             <div class="row-text">
-              <div class="row-title">单进程 CPU 过高</div>
+              <div class="row-title">{{ t("set.rule.procCpu") }}</div>
               <div class="rule-inputs">
                 <label>任一进程超过 <input v-model.number="alertCfg.procCpuPct" type="number" min="10" max="100" @change="updateAlert" /> %</label>
               </div>
@@ -418,13 +431,13 @@ function updateAlert(): void {
     </section>
 
     <section class="group">
-      <h3 class="group-title">告警记录</h3>
+      <h3 class="group-title">{{ t("set.group.alertLog") }}</h3>
       <div class="panel">
         <div class="log-head">
-          <span class="row-desc">最近 50 条 · 随历史数据库保留</span>
+          <span class="row-desc">{{ t("set.logKeep") }}</span>
           <span class="log-actions">
-            <button class="btn" @click="loadAlertLog">刷新</button>
-            <button class="btn" @click="clearAlertLog">清空</button>
+            <button class="btn" @click="loadAlertLog">{{ t("common.refresh") }}</button>
+            <button class="btn" @click="clearAlertLog">{{ t("common.clear") }}</button>
           </span>
         </div>
         <div v-if="alertLog.length" class="alert-list">
@@ -433,17 +446,17 @@ function updateAlert(): void {
             <span class="a-msg" :title="a.message">{{ a.message }}</span>
           </div>
         </div>
-        <div v-else class="log-none">暂无告警记录</div>
+        <div v-else class="log-none">{{ t("set.logEmpty") }}</div>
       </div>
     </section>
 
     <section class="group">
-      <h3 class="group-title">通用</h3>
+      <h3 class="group-title">{{ t("set.group.general") }}</h3>
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">开机自动启动</div>
-            <div class="row-desc">登录 Windows 后自动在后台启动 Pulse，并最小化到系统托盘</div>
+            <div class="row-title">{{ t("set.autostart") }}</div>
+            <div class="row-desc">{{ t("set.autostartDesc") }}</div>
           </div>
           <button class="switch" :class="{ on: autostart }" @click="toggleAutostart">
             <span class="knob"></span>
@@ -454,8 +467,8 @@ function updateAlert(): void {
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">采样频率</div>
-            <div class="row-desc">「省电」降低采样与刷新频率，笔记本用电池时更凉更省</div>
+            <div class="row-title">{{ t("set.sample") }}</div>
+            <div class="row-desc">{{ t("set.sampleDesc") }}</div>
           </div>
           <Seg
             :model-value="sampleMs"
@@ -465,29 +478,29 @@ function updateAlert(): void {
         </div>
         <div class="row row-sep">
           <div class="row-text">
-            <div class="row-title">全局快捷键</div>
-            <div class="row-desc">Ctrl+Alt+P 显示 / 隐藏主窗口 · Ctrl+Alt+W 显示 / 隐藏悬浮窗（系统级生效）</div>
+            <div class="row-title">{{ t("set.hotkeys") }}</div>
+            <div class="row-desc">{{ t("set.hotkeysDesc") }}</div>
           </div>
         </div>
       </div>
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">数据存储位置</div>
+            <div class="row-title">{{ t("set.dataDir") }}</div>
             <div class="mono-path" :title="dataDir.current">{{ dataDir.current || "—" }}</div>
-            <div class="row-desc">历史记录数据库（SQLite）的存放位置；更改后自动迁移现有数据，立即生效</div>
+            <div class="row-desc">{{ t("set.dataDirDesc") }}</div>
             <div v-if="dataMessage" class="message">{{ dataMessage }}</div>
           </div>
-          <button class="btn" @click="chooseDataDir">更改…</button>
+          <button class="btn" @click="chooseDataDir">{{ t("set.dataDirPick") }}</button>
         </div>
       </div>
       <div class="panel">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">托盘行为</div>
+            <div class="row-title">{{ t("set.tray") }}</div>
             <div class="row-desc">
-              点击窗口 ✕ 或右上角红色按钮：最小化到系统托盘继续采集，不会退出。<br />
-              左键单击托盘图标：显示 / 隐藏主窗口；右键：显示主窗口、悬浮窗开关、退出 Pulse。
+              {{ t("set.trayDesc1") }}<br />
+              {{ t("set.trayDesc2") }}
             </div>
           </div>
         </div>
@@ -495,26 +508,26 @@ function updateAlert(): void {
     </section>
 
     <section class="group">
-      <h3 class="group-title">关于</h3>
+      <h3 class="group-title">{{ t("set.group.about") }}</h3>
       <div class="panel">
         <div class="row">
           <div class="row-text">
             <div class="row-title">检查更新</div>
-            <div class="row-desc">填写更新源(latest.json 完整 URL)后检查;安装完成会自动重启</div>
+            <div class="row-desc">{{ t("up.endpointDesc") }}</div>
             <div class="update-row">
               <input
                 v-model="updateUrl"
                 type="text"
                 class="mono"
-                placeholder="https://your-server/pulse/latest.json"
+                :placeholder="t('up.endpointPh')"
               />
               <button class="btn" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkUpdates">
-                {{ updateState === "checking" ? "检查中…" : "检查更新" }}
+                {{ updateState === "checking" ? t("up.checking") : t("up.check") }}
               </button>
             </div>
-            <div v-if="updateState === 'uptodate'" class="update-state ok">已是最新版本</div>
+            <div v-if="updateState === 'uptodate'" class="update-state ok">{{ t("up.uptodate") }}</div>
             <div v-else-if="updateState === 'available'" class="update-state ok">
-              发现新版本 v{{ updateInfo?.version }}
+              {{ t("up.found", { v: updateInfo?.version ?? "" }) }}
               <span v-if="updateInfo?.notes" class="update-notes">{{ updateInfo.notes }}</span>
               <button class="btn" @click="installUpdate">{{ updateBtnLabel }}</button>
             </div>
@@ -523,15 +536,12 @@ function updateAlert(): void {
         </div>
       </div>
       <div class="panel">
-        <div class="kv"><span>应用</span><b>Pulse · 系统监控</b></div>
-        <div class="kv"><span>版本</span><b>{{ staticInfo?.appVersion ?? "0.1.0" }}</b></div>
-        <div class="kv"><span>技术栈</span><b>Tauri 2 · Rust · Vue 3 · ECharts</b></div>
-        <div class="kv"><span>数据来源</span><b>sysinfo（CPU / 内存 / 磁盘 / 网络 / 进程）· NVML（NVIDIA GPU）</b></div>
+        <div class="kv"><span>{{ t("set.about.appName") }}</span><b>Pulse · 系统监控</b></div>
+        <div class="kv"><span>{{ t("set.about.version") }}</span><b>{{ staticInfo?.appVersion ?? "0.1.0" }}</b></div>
+        <div class="kv"><span>{{ t("set.about.stack") }}</span><b>{{ t("set.about.stackValue") }}</b></div>
+        <div class="kv"><span>{{ t("set.about.source") }}</span><b>{{ t("set.about.sourceValue") }}</b></div>
       </div>
-      <p class="note">
-        说明：Windows 没有公开的 CPU 温度 API，温度数据依赖主板驱动暴露的传感器，检测不到时会自动隐藏。
-        GPU 温度来自 NVIDIA 驱动，通常可用。
-      </p>
+      <p class="note">{{ t("set.about.note") }}</p>
     </section>
   </div>
 </template>

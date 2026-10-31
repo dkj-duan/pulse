@@ -16,25 +16,26 @@ pub struct ServiceInfo {
 }
 
 fn state_text(code: u32) -> (&'static str, bool) {
+    // 返回代码,前端按 locale 映射文案
     match code {
-        SERVICE_RUNNING => ("运行中", true),
-        SERVICE_STOPPED => ("已停止", false),
-        SERVICE_START_PENDING => ("启动中", false),
-        SERVICE_STOP_PENDING => ("停止中", true),
-        SERVICE_PAUSE_PENDING => ("恢复中", true),
-        SERVICE_PAUSED => ("已暂停", true),
-        _ => ("未知", false),
+        SERVICE_RUNNING => ("running", true),
+        SERVICE_STOPPED => ("stopped", false),
+        SERVICE_START_PENDING => ("start_pending", false),
+        SERVICE_STOP_PENDING => ("stop_pending", true),
+        SERVICE_PAUSE_PENDING => ("pause_pending", true),
+        SERVICE_PAUSED => ("paused", true),
+        _ => ("other", false),
     }
 }
 
 fn start_type_text(code: u32) -> &'static str {
     match code {
-        SERVICE_AUTO_START => "自动",
-        SERVICE_DEMAND_START => "手动",
-        SERVICE_DISABLED => "已禁用",
-        SERVICE_BOOT_START => "引导",
-        SERVICE_SYSTEM_START => "系统",
-        _ => "其他",
+        SERVICE_AUTO_START => "auto",
+        SERVICE_DEMAND_START => "manual",
+        SERVICE_DISABLED => "disabled",
+        SERVICE_BOOT_START => "boot",
+        SERVICE_SYSTEM_START => "system",
+        _ => "other",
     }
 }
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 import Seg from "./Seg.vue";
 
 interface ServiceInfo {
@@ -17,6 +18,7 @@ const FILTERS = [
   { value: "running", label: "运行中" },
   { value: "stopped", label: "已停止" },
 ];
+// 模板内 label 经 t() 映射,见下方 filterOptions
 
 const services = ref<ServiceInfo[]>([]);
 const search = ref("");
@@ -58,6 +60,18 @@ async function act(s: ServiceInfo, action: "start" | "stop"): Promise<void> {
 
 const runningCount = computed(() => services.value.filter((s) => s.running).length);
 
+const filterOptions = computed(() =>
+  FILTERS.map((f) => ({
+    value: f.value,
+    label:
+      f.value === "running"
+        ? t("svc.state.running")
+        : f.value === "stopped"
+          ? t("svc.state.stopped")
+          : t("net.filter.all"),
+  }))
+);
+
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase();
   return services.value.filter((s) => {
@@ -78,11 +92,11 @@ function stateColor(s: ServiceInfo): string {
 <template>
   <div class="page rise">
     <header class="toolbar">
-      <h1>服务</h1>
-      <span class="t-sub">{{ runningCount }} 个运行中 · 启动 / 停止需要管理员权限</span>
+      <h1>{{ t("svc.title") }}</h1>
+      <span class="t-sub">{{ runningCount }} {{ t("svc.count") }} · {{ t("svc.adminNote") }}</span>
       <div class="t-right">
-        <input v-model="search" class="search" type="text" placeholder="搜索服务…" />
-        <Seg v-model="filter" :options="FILTERS" />
+        <input v-model="search" class="search" type="text" :placeholder="t('svc.search')" />
+        <Seg v-model="filter" :options="filterOptions" />
       </div>
     </header>
 
@@ -95,7 +109,7 @@ function stateColor(s: ServiceInfo): string {
             <path d="M4 4 h16 v6 h-16 z M4 14 h16 v6 h-16 z" fill="none" stroke="currentColor" stroke-width="1.7" />
             <path d="M6.8 7 h0.01 M6.8 17 h0.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
           </svg>
-          <span class="g-title">系统服务</span>
+          <span class="g-title">{{ t("svc.group") }}</span>
           <span class="g-count mono">{{ services.length }}</span>
         </div>
         <table>
@@ -115,24 +129,24 @@ function stateColor(s: ServiceInfo): string {
                 <small class="s-name mono">{{ s.name }}</small>
               </td>
               <td class="st">
-                <span class="state" :style="{ color: stateColor(s) }">{{ s.state }}</span>
+                <span class="state" :style="{ color: stateColor(s) }">{{ t(`svc.state.${s.state}`) }}</span>
               </td>
               <td class="st">
-                <span class="src-badge">{{ s.startType }}</span>
+                <span class="src-badge">{{ t(`svc.start.${s.startType}`) }}</span>
               </td>
               <td class="num mono">{{ s.running ? s.pid : "—" }}</td>
               <td class="op">
                 <template v-if="pending === s.name">
-                  <span class="pending">处理中…</span>
+                  <span class="pending">{{ t("svc.pending") }}</span>
                 </template>
                 <template v-else>
-                  <button v-if="s.running" class="btn" @click="act(s, 'stop')">停止</button>
-                  <button v-else class="btn" @click="act(s, 'start')">启动</button>
+                  <button v-if="s.running" class="btn" @click="act(s, 'stop')">{{ t("svc.stop") }}</button>
+                  <button v-else class="btn" @click="act(s, 'start')">{{ t("svc.start") }}</button>
                 </template>
               </td>
             </tr>
             <tr v-if="filtered.length === 0">
-              <td colspan="5" class="none">没有匹配的服务</td>
+              <td colspan="5" class="none">{{ t("svc.none") }}</td>
             </tr>
           </tbody>
         </table>

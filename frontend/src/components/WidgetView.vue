@@ -8,6 +8,7 @@ import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewW
 import { initStore, loadWidgetCfg, store, type WidgetCfg } from "../store";
 import { isDark } from "../theme";
 import { fmtBytes, fmtSpeed, fmtUptime, pctColor } from "../utils";
+import { t } from "../i18n";
 
 const win = getCurrentWebviewWindow();
 let moveTimer: number | undefined;
@@ -322,13 +323,13 @@ const rows = computed<Row[]>(() => {
     switch (key) {
       case "cpu": {
         const v = s?.cpuTotal ?? 0;
-        out.push({ key, label: "CPU", value: `${v.toFixed(0)}%`, color: pctColor(v), bar: v });
+        out.push({ key, label: t("w.item.cpu"), value: `${v.toFixed(0)}%`, color: pctColor(v), bar: v });
         break;
       }
       case "mem":
         out.push({
           key,
-          label: "内存",
+          label: t("w.item.mem"),
           value: `${memPct.value.toFixed(0)}%`,
           color: pctColor(memPct.value),
           bar: memPct.value,
@@ -338,68 +339,68 @@ const rows = computed<Row[]>(() => {
         if (s?.gpu) {
           out.push({
             key,
-            label: "GPU",
+            label: t("w.item.gpu"),
             value: `${s.gpu.util}%`,
             color: pctColor(s.gpu.util),
             bar: s.gpu.util,
           });
         } else {
-          out.push({ key, label: "GPU", value: "—" });
+          out.push({ key, label: t("w.item.gpu"), value: "—" });
         }
         break;
       case "net":
         out.push({
           key,
-          label: "网速",
+          label: t("w.item.net"),
           value: `${fmtSpeed(mainNet.value?.rxBps ?? 0)} / ${fmtSpeed(mainNet.value?.txBps ?? 0)}`,
         });
         break;
       case "temp":
         if (s?.gpu && s.gpu.temp > 0) {
-          out.push({ key, label: "GPU 温度", value: `${s.gpu.temp}°C`, color: pctColor(s.gpu.temp) });
+          out.push({ key, label: t("w.item.temp"), value: `${s.gpu.temp}°C`, color: pctColor(s.gpu.temp) });
         } else {
-          out.push({ key, label: "GPU 温度", value: "—" });
+          out.push({ key, label: t("w.item.temp"), value: "—" });
         }
         break;
       case "disk":
         out.push({
           key,
-          label: "磁盘读写",
+          label: t("w.item.disk"),
           value: `${fmtSpeed(s?.diskReadBps ?? 0)} / ${fmtSpeed(s?.diskWriteBps ?? 0)}`,
         });
         break;
       case "ping":
         out.push({
           key,
-          label: "延迟",
-          value: pingMs.value != null ? `${pingMs.value.toFixed(0)} ms` : "超时",
+          label: t("w.item.ping"),
+          value: pingMs.value != null ? `${pingMs.value.toFixed(0)} ms` : t("w.timeout"),
           color: pingMs.value != null ? latencyColor(pingMs.value) : "#e5544b",
         });
         break;
       case "hz":
         out.push({
           key,
-          label: "刷新率",
+          label: t("w.item.hz"),
           value: hz.value != null ? `${hz.value.toFixed(0)} Hz` : "—",
         });
         break;
       case "uptime":
-        out.push({ key, label: "运行", value: fmtUptime(s?.uptimeSecs ?? 0) });
+        out.push({ key, label: t("w.item.uptimeShort"), value: fmtUptime(s?.uptimeSecs ?? 0) });
         break;
       case "procs":
-        out.push({ key, label: "进程", value: String(s?.procCount ?? 0) });
+        out.push({ key, label: t("w.item.procs"), value: String(s?.procCount ?? 0) });
         break;
       case "battery": {
         const bat = s?.battery;
         if (bat) {
           out.push({
             key,
-            label: "电池",
-            value: `${bat.percent}% · ${bat.acOnline ? "充电" : "电池"}`,
+            label: t("w.item.battery"),
+            value: `${bat.percent}% · ${bat.acOnline ? t("w.charging") : t("w.onBattery")}`,
             color: bat.acOnline ? undefined : pctColor(bat.percent),
           });
         } else {
-          out.push({ key, label: "电池", value: "—" });
+          out.push({ key, label: t("w.item.battery"), value: "—" });
         }
         break;
       }
@@ -433,12 +434,12 @@ const memText = computed(() => {
       </span>
       <b v-if="collapsed" class="w-mini">{{ miniValue }}</b>
       <span class="w-actions">
-        <button class="w-btn" :title="collapsed ? '展开' : '收起为胶囊'" @click.stop="toggleCollapse">
+        <button class="w-btn" :title="collapsed ? t('w.expand') : t('w.collapse')" @click.stop="toggleCollapse">
           <svg viewBox="0 0 12 12" :class="{ flip: collapsed }">
             <path d="M3 4.5 L6 7.5 L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
-        <button class="w-btn" title="隐藏（托盘菜单可再次打开）" @click.stop="hide">
+        <button class="w-btn" :title="t('w.hide')" @click.stop="hide">
           <svg viewBox="0 0 12 12">
             <path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
           </svg>

@@ -4,6 +4,7 @@ import { animate, motion, useMotionValue } from "motion-v";
 import type { MinuteStat } from "../types";
 import { palette } from "../theme";
 import { fmtBytes, fmtSpeed } from "../utils";
+import { t } from "../i18n";
 
 /* ══ 网络流量堆叠卡（移植自 Bencho StackedBars，MIT）═════════
    每个小时（或天）一根柱：下载/上传两段堆叠，基线下反挂该时段
@@ -224,14 +225,14 @@ function clear(): void {
   at.value = null;
 }
 
-const sub = computed(() => (props.mode === "24h" ? "近 24 小时 · 按小时" : "近 7 天 · 按天"));
+const sub = computed(() => (props.mode === "24h" ? t("hist.trafficSub24") : t("hist.trafficSub7d")));
 </script>
 
 <template>
   <div ref="rootEl" class="stb" :data-scrub="cur ? '' : undefined" :style="{ '--stb-r': `${r}px`, '--stb-rr': `${r + 3}px` }">
     <div class="stb-head">
       <div class="stb-titles">
-        <div class="stb-title">网络流量</div>
+        <div class="stb-title">{{ t("hist.traffic") }}</div>
         <div class="stb-sub">{{ sub }}</div>
       </div>
     </div>
@@ -248,10 +249,10 @@ const sub = computed(() => (props.mode === "24h" ? "近 24 小时 · 按小时" 
           >{{ ch }}</span
         >
       </span>
-      <span class="stb-unit">总流量</span>
+      <span class="stb-unit">{{ t("hist.trafficTotal") }}</span>
     </div>
 
-    <div v-if="n === 0" class="stb-empty">暂无采样数据 · 应用运行期间每分钟落一条记录</div>
+    <div v-if="n === 0" class="stb-empty">{{ t("hist.empty") }}</div>
     <div
       v-else
       ref="plotEl"
@@ -299,17 +300,17 @@ const sub = computed(() => (props.mode === "24h" ? "近 24 小时 · 按小时" 
           </div>
           <div class="stb-tip-row">
             <i :style="{ '--c': palette.green }" />
-            <span>下载</span>
+            <span>{{ t("hist.down") }}</span>
             <b>{{ fmtBytes(cur.down) }}</b>
           </div>
           <div class="stb-tip-row">
             <i :style="{ '--c': palette.blue }" />
-            <span>上传</span>
+            <span>{{ t("hist.up") }}</span>
             <b>{{ fmtBytes(cur.up) }}</b>
           </div>
           <div class="stb-tip-row" data-esc>
             <i />
-            <span>峰值速率</span>
+            <span>{{ t("hist.peakRate") }}</span>
             <b>{{ fmtSpeed(cur.peak) }}</b>
           </div>
         </template>
