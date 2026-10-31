@@ -5,12 +5,13 @@ Tauri 2 + Rust（sysinfo / NVML / Win32）+ Vue 3 + ECharts 的桌面系统监�
 
 ## 架构速览
 
-- `src-tauri/src/sampler.rs` — 唯一数据源：1 秒采样线程 → `metrics` 事件广播 + 3600 点环形缓冲 + 分钟级 SQLite（`history.rs`）
-- `src-tauri/src/commands.rs` — 全部 IPC 命令；结构体字段 camelCase（serde rename）
-- `src-tauri/src/{netstat,startup,winlist,icons,alerts,history}.rs` — 网络连接 / 启动项 / 窗口归属 / exe 图标 / 告警 / 历史库
-- `src/store.ts` — 前端唯一状态源（latest + history + 告警/悬浮窗配置），主窗口隐藏（`document.hidden`）时跳过缓冲
-- `src/theme.ts` — 深浅主题唯一来源：CSS 变量（App.vue）+ ECharts 色板（`palette`）
-- `src/components/WidgetView.vue` — 独立 webview 悬浮窗（`?view=widget`），与主窗口经 `widget-cfg` 事件同步配置
+- 前端在 `frontend/`（Vue 3 + Vite），Rust 后端在 `backend/`（Tauri 2，原 `src-tauri/`）
+- `backend/src/sampler.rs` — 唯一数据源：1 秒采样线程 → `metrics` 事件广播 + 3600 点环形缓冲 + 分钟级 SQLite（`backend/src/history.rs`）
+- `backend/src/commands.rs` — 全部 IPC 命令；结构体字段 camelCase（serde rename）
+- `backend/src/{netstat,startup,winlist,icons,alerts,history}.rs` — 网络连接 / 启动项 / 窗口归属 / exe 图标 / 告警 / 历史库
+- `frontend/src/store.ts` — 前端唯一状态源（latest + history + 告警/悬浮窗配置），主窗口隐藏（`document.hidden`）时跳过缓冲
+- `frontend/src/theme.ts` — 深浅主题唯一来源：CSS 变量（App.vue）+ ECharts 色板（`palette`）
+- `frontend/src/components/WidgetView.vue` — 独立 webview 悬浮窗（`?view=widget`），与主窗口经 `widget-cfg` 事件同步配置；不加载 App.vue 全局样式，令牌需自带或写字面值
 
 ## 设计令牌（唯一配色来源，禁止硬编码颜色）
 
@@ -32,14 +33,16 @@ Tauri 2 + Rust（sysinfo / NVML / Win32）+ Vue 3 + ECharts 的桌面系统监�
 
 ## 动画系统（统一时长与缓动）
 
-标准缓动 `cubic-bezier(0.22, 1, 0.36, 1)`（弹性收尾）；时长档位：微交互 0.12–0.2s / 常规 0.25–0.45s / 位移编排 0.55s。
+标准缓动 `cubic-bezier(0.22, 1, 0.36, 1)`（弹性收尾）；时长档位：微交互 0.12–0.2s / 常规 0.25–0.45s / 位移编排 0.55s。令牌化：`--ease`、`--spring`、`--t-fast/med/slow`（App.vue `:root`），新样式一律引用令牌，不再手写曲线。
 
 - 页面切换：`<Transition name="page" mode="out-in">` + `.page-*`（App.vue）
 - 列表换位：`<TransitionGroup tag="tbody" name="row">` + `.row-move`（FLIP），行进出有淡入淡出
-- 入场编排：容器加 `.rise`，子元素 50ms 阶梯上浮
+- 入场编排：容器加 `.rise`，子元素 50ms 阶梯上浮 + 模糊收焦
 - 悬停：卡片浮起 -2px；按钮按下 scale(0.96)；展开箭头 rotate 0.2s
-- 进度条/热度色块：width/background 过渡 0.4–0.6s linear-ish，禁止跳变
-- 禁止：animate `width/height/top/left` 做位移动画（用 transform）；在每秒更新的图表上开 ECharts `animation`（会闪烁）
+- 进度条/热度色块：width/background 过渡 0.45s `--ease`，禁止跳变
+- 分段控件一律用 `components/Seg.vue`（滑块 thumb 走 transform）；开关样式在 App.vue 全局 `.switch`
+- 弹簧物理（ring/tooltip 滑移等）用 motion-v（`useMotionValue` + `animate`，见 TrafficCard.vue）；禁止再引其他动画库
+- 禁止：animate `width/height/top/left` 做位移动画（用 transform）；在每秒更新的图表上开 ECharts `animation`（会闪烁）——低频刷新的历史图可开（`makeLineOption` 的 `animate: true`）
 
 ## 数据口径（显示值必须与任务管理器可比）
 
@@ -59,7 +62,7 @@ Tauri 2 + Rust（sysinfo / NVML / Win32）+ Vue 3 + ECharts 的桌面系统监�
 
 ## 其他约束
 
-- 新 IPC 命令必须：commands.rs 实现 + lib.rs `generate_handler` 注册 + 必要时 capabilities 加权限；Windows 专属代码放 `#[cfg(windows)]` 并提供非 Windows 回退
-- 禁止引入新 UI 框架/CSS 库；图标优先内联 SVG（stroke 1.7–1.8）
+- 新 IPC 命令必须：backend/src/commands.rs 实现 + lib.rs `generate_handler` 注册 + 必要时 capabilities 加权限；Windows 专属代码放 `#[cfg(windows)]` 并提供非 Windows 回退
+- 禁止引入新 UI 框架/CSS 库；动画库只有 motion-v（已引入）；图标优先内联 SVG（stroke 1.7–1.8）
 - 中文文案，语气克制；错误信息可直接展示给用户
-- 改完必须：`cargo check`（src-tauri）+ `npm run build`（含 vue-tsc）全绿后再交付
+- 改完必须：`cargo check`（backend/）+ `npm run build`（含 vue-tsc）全绿后再交付

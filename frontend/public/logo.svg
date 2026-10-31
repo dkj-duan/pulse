@@ -1,0 +1,21 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Pulse · 系统监控 —— 项目标志
+       仪器面板语言：实底深色圆角方砖，心电波形从左缘切入（持续监测），
+       末端绿色圆点即界面里的「实时」指示。扁平双色，无渐变无光效。 -->
+  <defs>
+    <clipPath id="tile">
+      <rect x="0" y="0" width="1024" height="1024" rx="216" ry="216"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" rx="216" fill="#14171A"/>
+  <g clip-path="url(#tile)">
+    <path
+      d="M -48 544 H 152 L 204 468 L 256 544 H 312 L 352 296 L 404 712 L 446 520 L 488 544 H 640 L 692 476 L 744 544 H 800 L 842 312 L 894 700 L 934 536 L 962 544"
+      fill="none"
+      stroke="#4DA3FF"
+      stroke-width="54"
+      stroke-linecap="round"
+      stroke-linejoin="round"/>
+    <circle cx="962" cy="544" r="44" fill="#42C878"/>
+  </g>
+</svg>

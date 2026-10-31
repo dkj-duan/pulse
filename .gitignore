@@ -24,6 +24,6 @@ dist-ssr
 *.sw?
 
 # Rust / Tauri
-src-tauri/target/
-src-tauri/gen/schemas/
+backend/target/
+backend/gen/schemas/
 .zcode/
