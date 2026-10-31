@@ -128,8 +128,8 @@ async function loadConns(): Promise<void> {
       }
     }
     connPorts.value = map;
-  } catch {
-    /* 忽略 */
+  } catch (e) {
+    error.value = "连接表加载失败: " + String(e);
   }
 }
 onBeforeUnmount(() => {
