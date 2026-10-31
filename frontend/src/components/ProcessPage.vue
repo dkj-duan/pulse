@@ -109,16 +109,20 @@ onMounted(() => {
 });
 let connTimer: ReturnType<typeof setInterval> | null = null;
 const connPorts = ref(new Map<number, Set<number>>()); // 端口 -> 占用它的 pid 集合
+const procPorts = ref(new Map<number, number[]>()); // pid -> 端口列表(监听在前,供端口列显示)
 
 async function loadConns(): Promise<void> {
   try {
     const conns = await invoke<
-      { pid: number; local: string; remote: string }[]
+      { pid: number; local: string; remote: string; state: string }[]
     >("get_netstat_connections");
     const map = new Map<number, Set<number>>();
+    const byPid = new Map<number, Set<number>>();
+    const listening = new Map<number, Set<number>>();
     for (const c of conns) {
-      for (const addr of [c.local, c.remote]) {
-        const port = Number(addr.split(":").pop());
+      const localPort = Number(c.local.split(":").pop());
+      const remotePort = Number(c.remote.split(":").pop());
+      for (const port of [localPort, remotePort]) {
         if (!port) continue;
         let set = map.get(port);
         if (!set) {
@@ -126,13 +130,50 @@ async function loadConns(): Promise<void> {
           map.set(port, set);
         }
         set.add(c.pid);
+        let ps = byPid.get(c.pid);
+        if (!ps) {
+          ps = new Set();
+          byPid.set(c.pid, ps);
+        }
+        ps.add(port);
+      }
+      if (c.state === "LISTENING" && localPort) {
+        let ls = listening.get(c.pid);
+        if (!ls) {
+          ls = new Set();
+          listening.set(c.pid, ls);
+        }
+        ls.add(localPort);
       }
     }
     connPorts.value = map;
+    const merged = new Map<number, number[]>();
+    for (const [pid, ps] of byPid) {
+      const ls = listening.get(pid);
+      merged.set(pid, [
+        ...([...(ls ?? [])].sort((a, b) => a - b)),
+        ...([...ps].filter((q) => !ls?.has(q)).sort((a, b) => a - b)),
+      ]);
+    }
+    procPorts.value = merged;
   } catch (e) {
     error.value = "连接表加载失败: " + String(e);
   }
 }
+/* 端口列:最多展示 3 个,余量以 +N 汇总,悬停看全量 */
+const PORTS_MAX = 3;
+
+function portsOf(pid: number): number[] {
+  return procPorts.value.get(pid) ?? [];
+}
+
+function fmtPorts(pid: number): string {
+  const list = portsOf(pid);
+  if (list.length === 0) return "";
+  const head = list.slice(0, PORTS_MAX).join(", ");
+  return list.length > PORTS_MAX ? `${head} +${list.length - PORTS_MAX}` : head;
+}
+
 onBeforeUnmount(() => {
   if (connTimer) clearInterval(connTimer);
 });
@@ -527,6 +568,7 @@ async function kill(pid: number): Promise<void> {
             <th class="num" :title="`已用 ${fmtBytes(totals.mem)}`">{{ t("proc.col.mem") }}</th>
             <th class="num" :title="`全盘 ${fmtSpeed(totals.disk)}`">{{ t("proc.col.disk") }}</th>
             <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
+            <th class="ports">{{ t("proc.col.ports") }}</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -564,6 +606,10 @@ async function kill(pid: number): Promise<void> {
             <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
             <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
             <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
+            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
+              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
+              <span v-else class="noport">—</span>
+            </td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
                 <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
@@ -591,6 +637,7 @@ async function kill(pid: number): Promise<void> {
             <th class="num">{{ t("proc.col.mem") }}</th>
             <th class="num">{{ t("proc.col.disk") }}</th>
             <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
+            <th class="ports">{{ t("proc.col.ports") }}</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -628,6 +675,10 @@ async function kill(pid: number): Promise<void> {
             <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
             <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
             <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
+            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
+              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
+              <span v-else class="noport">—</span>
+            </td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
                 <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
@@ -656,6 +707,7 @@ async function kill(pid: number): Promise<void> {
             <th class="num">{{ t("proc.col.mem") }}</th>
             <th class="num">{{ t("proc.col.disk") }}</th>
             <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
+            <th class="ports">{{ t("proc.col.ports") }}</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -686,6 +738,10 @@ async function kill(pid: number): Promise<void> {
             <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
             <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
             <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
+            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
+              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
+              <span v-else class="noport">—</span>
+            </td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
                 <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
@@ -695,7 +751,7 @@ async function kill(pid: number): Promise<void> {
             </td>
           </tr>
           <tr v-if="windowsRows.length === 0">
-            <td colspan="6" class="none">{{ t("proc.noneBg") }}</td>
+            <td colspan="7" class="none">{{ t("proc.noneBg") }}</td>
           </tr>
         </tbody>
       </table>
@@ -748,6 +804,19 @@ table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
+}
+.ports,
+th.ports {
+  text-align: right;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.ports .mono {
+  font-family: var(--font-mono);
+}
+.noport {
+  opacity: 0.55;
 }
 thead th {
   color: var(--text-3);
