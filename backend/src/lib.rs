@@ -8,6 +8,7 @@ mod ntutil;
 mod sampler;
 mod services;
 mod startup;
+mod verinfo;
 mod updater;
 mod winlist;
 

@@ -53,6 +53,8 @@ pub struct ProcInfo {
     pub disk_write: u64,
     /// 是否拥有可见的顶层窗口（用于区分「应用」）
     pub has_window: bool,
+    /// 应用显示名(窗口标题 > exe 文件描述 > 进程名)
+    pub display: Option<String>,
     /// ETW 每进程网速(B/s);未启用时为 0
     pub net_rx: u64,
     pub net_tx: u64,
@@ -98,7 +100,6 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
         .sys
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let window_pids = crate::winlist::visible_window_pids();
     // sysinfo 的进程 CPU 是单核归一化（16 线程最多 1600%），
     // 这里除以核心数，与任务管理器「整机占用」口径对齐（最多 100%）
     let ncpu = sys.cpus().len().max(1) as f32;
@@ -109,6 +110,9 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
         .clone();
     // 内存口径对齐任务管理器(专用工作集);查询失败回退 sysinfo 的 RSS
     let pws = crate::ntutil::private_working_sets();
+    let app_windows = crate::winlist::app_windows();
+    let window_pids = &app_windows.pids;
+    let titles = &app_windows.titles;
     let mut list: Vec<ProcInfo> = sys
         .processes()
         .iter()
@@ -128,6 +132,17 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
                 disk_read: io.read_bytes,
                 disk_write: io.written_bytes,
                 has_window: window_pids.contains(&pid.as_u32()),
+                display: if window_pids.contains(&pid.as_u32()) {
+                    titles
+                        .get(&pid.as_u32())
+                        .cloned()
+                        .or_else(|| {
+                            p.exe()
+                                .and_then(|e| crate::verinfo::file_description(&e.to_string_lossy()))
+                        })
+                } else {
+                    None
+                },
                 net_rx,
                 net_tx,
             }
