@@ -423,6 +423,15 @@ fn run(app: tauri::AppHandle) {
 
         let _ = tauri::Emitter::emit(&app, "metrics", &sample);
 
+        // ETW 每进程网速差值
+        let interval_ms = {
+            let state = app.state::<AppState>();
+            state
+                .sample_interval
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        crate::nettrace::tick(&app, interval_ms.max(250));
+
         // 告警评估
         crate::alerts::evaluate(&app, &sample);
 

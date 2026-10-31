@@ -53,6 +53,9 @@ pub struct ProcInfo {
     pub disk_write: u64,
     /// 是否拥有可见的顶层窗口（用于区分「应用」）
     pub has_window: bool,
+    /// ETW 每进程网速(B/s);未启用时为 0
+    pub net_rx: u64,
+    pub net_tx: u64,
 }
 
 #[tauri::command]
@@ -99,11 +102,20 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
     // sysinfo 的进程 CPU 是单核归一化（16 线程最多 1600%），
     // 这里除以核心数，与任务管理器「整机占用」口径对齐（最多 100%）
     let ncpu = sys.cpus().len().max(1) as f32;
+    let net_bps = state
+        .net_bps
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let mut list: Vec<ProcInfo> = sys
         .processes()
         .iter()
         .map(|(pid, p)| {
             let io = p.disk_usage();
+            let (net_rx, net_tx) = net_bps
+                .get(&pid.as_u32())
+                .copied()
+                .unwrap_or((0, 0));
             ProcInfo {
                 pid: pid.as_u32(),
                 parent_pid: p.parent().map(|x| x.as_u32()),
@@ -114,6 +126,8 @@ pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<b
                 disk_read: io.read_bytes,
                 disk_write: io.written_bytes,
                 has_window: window_pids.contains(&pid.as_u32()),
+                net_rx,
+                net_tx,
             }
         })
         .collect();
@@ -396,6 +410,11 @@ pub fn is_widget_visible(app: AppHandle) -> bool {
     app.get_webview_window("widget")
         .map(|w| w.is_visible().unwrap_or(false))
         .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn nettrace_available() -> bool {
+    crate::nettrace::active()
 }
 
 #[tauri::command]

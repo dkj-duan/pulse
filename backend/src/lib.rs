@@ -3,6 +3,7 @@ mod commands;
 mod history;
 mod icons;
 mod netstat;
+mod nettrace;
 mod ntutil;
 mod sampler;
 mod services;
@@ -35,6 +36,12 @@ pub struct AppState {
     pub history_db: Mutex<Option<HistoryDb>>,
     /// 采样间隔（毫秒，低功耗模式可调），下限 250
     pub sample_interval: AtomicU32,
+    /// ETW 累计字节数(pid -> (rx, tx))
+    pub net_totals: Mutex<HashMap<u32, (u64, u64)>>,
+    /// 上 tick 的累计快照(差值基线)
+    pub net_prev: Mutex<HashMap<u32, (u64, u64)>>,
+    /// 每 tick 速率(pid -> (rx_bps, tx_bps))
+    pub net_bps: Mutex<HashMap<u32, (u64, u64)>>,
 }
 
 impl AppState {
@@ -48,6 +55,9 @@ impl AppState {
             alert_cooldowns: Mutex::new(HashMap::new()),
             history_db: Mutex::new(None),
             sample_interval: AtomicU32::new(1000),
+            net_totals: Mutex::new(HashMap::new()),
+            net_prev: Mutex::new(HashMap::new()),
+            net_bps: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -149,6 +159,7 @@ pub fn run() {
             commands::get_netstat_connections,
             commands::get_services,
             commands::control_service,
+            commands::nettrace_available,
             commands::set_widget_visible,
             commands::set_widget_click_through,
             commands::is_widget_visible,
@@ -208,6 +219,9 @@ pub fn run() {
             .build()?;
 
             sampler::start(app.handle().clone());
+
+            // 管理员身份时启动 ETW 每进程网速跟踪
+            nettrace::start(app.handle().clone());
 
             let show_item = MenuItem::with_id(app, "open", "显示主窗口", true, None::<&str>)?;
             let widget_item =

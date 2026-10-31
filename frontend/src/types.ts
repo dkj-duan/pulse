@@ -59,6 +59,8 @@ export interface ProcInfo {
   diskRead: number;
   diskWrite: number;
   hasWindow: boolean;
+  netRx: number;
+  netTx: number;
 }
 
 export interface StaticInfo {

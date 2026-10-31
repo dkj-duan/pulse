@@ -7,14 +7,25 @@ import { store } from "../store";
 import { fmtBytes, fmtSpeed, pctColor } from "../utils";
 import Seg from "./Seg.vue";
 
-type SortKey = "cpu" | "mem" | "disk";
+type SortKey = "cpu" | "mem" | "disk" | "net";
 
 const SORTS: { key: SortKey; label: string }[] = [
   { key: "cpu", label: "CPU" },
   { key: "mem", label: "内存" },
   { key: "disk", label: "磁盘" },
+  { key: "net", label: "网络" },
 ];
 const sortOptions = SORTS.map((s) => ({ value: s.key, label: s.label }));
+
+/* ETW 每进程网速:仅管理员身份运行时可用 */
+const netAvail = ref(false);
+onMounted(async () => {
+  try {
+    netAvail.value = await invoke<boolean>("nettrace_available");
+  } catch {
+    netAvail.value = false;
+  }
+});
 
 const procs = ref<ProcInfo[]>([]);
 const sortBy = ref<SortKey>("cpu");
@@ -113,6 +124,7 @@ interface Vals {
   cpu: number;
   mem: number;
   disk: number;
+  net: number;
 }
 
 const ownSmooth = ref(new Map<number, Vals>());
@@ -120,7 +132,12 @@ const ownSmooth = ref(new Map<number, Vals>());
 watch(procs, (list) => {
   const m = new Map(ownSmooth.value);
   for (const p of list) {
-    const cur: Vals = { cpu: p.cpu, mem: p.mem, disk: p.diskRead + p.diskWrite };
+    const cur: Vals = {
+      cpu: p.cpu,
+      mem: p.mem,
+      disk: p.diskRead + p.diskWrite,
+      net: p.netRx + p.netTx,
+    };
     const prev = m.get(p.pid);
     m.set(
       p.pid,
@@ -129,6 +146,7 @@ watch(procs, (list) => {
             cpu: prev.cpu * 0.6 + cur.cpu * 0.4,
             mem: prev.mem * 0.6 + cur.mem * 0.4,
             disk: prev.disk * 0.6 + cur.disk * 0.4,
+            net: prev.net * 0.6 + cur.net * 0.4,
           }
         : cur
     );
@@ -154,26 +172,37 @@ const tree = computed(() => {
     }
   }
   // 子树聚合（含进程数），带环保护
-  const agg = new Map<number, { cpu: number; mem: number; disk: number; size: number }>();
+  const agg = new Map<number, { cpu: number; mem: number; disk: number; net: number; size: number }>();
   const inProgress = new Set<number>();
-  const calc = (p: ProcInfo): { cpu: number; mem: number; disk: number; size: number } => {
+  const calc = (
+    p: ProcInfo
+  ): { cpu: number; mem: number; disk: number; net: number; size: number } => {
     const cached = agg.get(p.pid);
     if (cached) return cached;
-    if (inProgress.has(p.pid)) return { cpu: p.cpu, mem: p.mem, disk: p.diskRead + p.diskWrite, size: 1 };
+    if (inProgress.has(p.pid))
+      return {
+        cpu: p.cpu,
+        mem: p.mem,
+        disk: p.diskRead + p.diskWrite,
+        net: p.netRx + p.netTx,
+        size: 1,
+      };
     inProgress.add(p.pid);
     let cpu = p.cpu;
     let mem = p.mem;
     let disk = p.diskRead + p.diskWrite;
+    let net = p.netRx + p.netTx;
     let size = 1;
     for (const c of kids.get(p.pid) ?? []) {
       const t = calc(c);
       cpu += t.cpu;
       mem += t.mem;
       disk += t.disk;
+      net += t.net;
       size += t.size;
     }
     inProgress.delete(p.pid);
-    const v = { cpu, mem, disk, size };
+    const v = { cpu, mem, disk, net, size };
     agg.set(p.pid, v);
     return v;
   };
@@ -224,7 +253,13 @@ watch([appRoots, tree], () => {
   const { agg } = tree.value;
   const m = new Map(appSmooth.value);
   for (const root of appRoots.value) {
-    const raw = agg.get(root.pid) ?? { cpu: root.cpu, mem: root.mem, disk: root.diskRead + root.diskWrite, size: 1 };
+    const raw = agg.get(root.pid) ?? {
+      cpu: root.cpu,
+      mem: root.mem,
+      disk: root.diskRead + root.diskWrite,
+      net: root.netRx + root.netTx,
+      size: 1,
+    };
     const prev = m.get(root.pid);
     m.set(
       root.pid,
@@ -233,8 +268,9 @@ watch([appRoots, tree], () => {
             cpu: prev.cpu * 0.6 + raw.cpu * 0.4,
             mem: prev.mem * 0.6 + raw.mem * 0.4,
             disk: prev.disk * 0.6 + raw.disk * 0.4,
+            net: prev.net * 0.6 + raw.net * 0.4,
           }
-        : { cpu: raw.cpu, mem: raw.mem, disk: raw.disk }
+        : { cpu: raw.cpu, mem: raw.mem, disk: raw.disk, net: raw.net }
     );
   }
   if (m.size > 500) {
@@ -258,11 +294,24 @@ interface Row {
 const searching = computed(() => search.value.trim().length > 0);
 
 function ownVals(p: ProcInfo): Vals {
-  return ownSmooth.value.get(p.pid) ?? { cpu: p.cpu, mem: p.mem, disk: p.diskRead + p.diskWrite };
+  return (
+    ownSmooth.value.get(p.pid) ?? {
+      cpu: p.cpu,
+      mem: p.mem,
+      disk: p.diskRead + p.diskWrite,
+      net: p.netRx + p.netTx,
+    }
+  );
 }
 
 const sortValOf = (d: Vals): number =>
-  sortBy.value === "cpu" ? d.cpu : sortBy.value === "mem" ? d.mem : d.disk;
+  sortBy.value === "cpu"
+    ? d.cpu
+    : sortBy.value === "mem"
+      ? d.mem
+      : sortBy.value === "net"
+        ? d.net
+        : d.disk;
 
 const appRows = computed<Row[]>(() => {
   const { kids, agg } = tree.value;
@@ -275,7 +324,12 @@ const appRows = computed<Row[]>(() => {
   for (const root of sorted) {
     const d =
       appSmooth.value.get(root.pid) ??
-      ({ cpu: root.cpu, mem: root.mem, disk: root.diskRead + root.diskWrite } as Vals);
+      ({
+        cpu: root.cpu,
+        mem: root.mem,
+        disk: root.diskRead + root.diskWrite,
+        net: root.netRx + root.netTx,
+      } as Vals);
     const size = agg.get(root.pid)?.size ?? 1;
     rows.push({ p: root, depth: 0, childCount: size - 1, isApp: true, groupSize: size, display: d });
     if (expanded.value.has(root.pid)) {
@@ -382,7 +436,7 @@ async function kill(pid: number): Promise<void> {
   <div class="page rise">
     <header class="toolbar">
       <h1>进程</h1>
-      <span class="t-sub">{{ procs.length }} 个进程 · {{ appRows.length }} 个应用 · 点击 ▸ 展开 · 位置变化自动平滑过渡</span>
+      <span class="t-sub">{{ procs.length }} 个进程 · {{ appRows.length }} 个应用 · 点击 ▸ 展开<span v-if="!netAvail"> · 每进程网速需以管理员身份运行</span></span>
       <div class="t-right">
         <input v-model="search" class="search" type="text" placeholder="搜索进程名或 PID…" />
         <Seg v-model="sortBy" :options="sortOptions" />
@@ -405,6 +459,7 @@ async function kill(pid: number): Promise<void> {
             <th class="num" :title="`总 CPU ${totals.cpu.toFixed(1)}%`">CPU</th>
             <th class="num" :title="`已用 ${fmtBytes(totals.mem)}`">内存</th>
             <th class="num" :title="`全盘 ${fmtSpeed(totals.disk)}`">磁盘</th>
+            <th v-if="netAvail" class="num">网络</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -441,6 +496,7 @@ async function kill(pid: number): Promise<void> {
             </td>
             <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
             <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
+            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
                 <button class="btn danger" @click="kill(row.p.pid)">确认结束</button>
@@ -467,6 +523,7 @@ async function kill(pid: number): Promise<void> {
             <th class="num">CPU</th>
             <th class="num">内存</th>
             <th class="num">磁盘</th>
+            <th v-if="netAvail" class="num">网络</th>
             <th class="op"></th>
           </tr>
         </thead>
@@ -503,6 +560,7 @@ async function kill(pid: number): Promise<void> {
             </td>
             <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
             <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
+            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
             <td class="op">
               <template v-if="confirmPid === row.p.pid">
                 <button class="btn danger" @click="kill(row.p.pid)">确认结束</button>
