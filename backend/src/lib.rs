@@ -8,6 +8,7 @@ mod ntutil;
 mod sampler;
 mod services;
 mod startup;
+mod updater;
 mod winlist;
 
 use std::collections::{HashMap, VecDeque};
@@ -42,6 +43,8 @@ pub struct AppState {
     pub net_prev: Mutex<HashMap<u32, (u64, u64)>>,
     /// 每 tick 速率(pid -> (rx_bps, tx_bps))
     pub net_bps: Mutex<HashMap<u32, (u64, u64)>>,
+    /// 检查更新后暂存的 Update 对象(供安装命令使用)
+    pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
 impl AppState {
@@ -58,6 +61,7 @@ impl AppState {
             net_totals: Mutex::new(HashMap::new()),
             net_prev: Mutex::new(HashMap::new()),
             net_bps: Mutex::new(HashMap::new()),
+            pending_update: Mutex::new(None),
         }
     }
 }
@@ -107,6 +111,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -160,6 +165,9 @@ pub fn run() {
             commands::get_services,
             commands::control_service,
             commands::nettrace_available,
+            updater::check_updates,
+            updater::install_update,
+            updater::install_update_available,
             commands::set_widget_visible,
             commands::set_widget_click_through,
             commands::is_widget_visible,

@@ -417,6 +417,7 @@ pub fn nettrace_available() -> bool {
     crate::nettrace::active()
 }
 
+
 #[tauri::command]
 pub async fn ping_latency(host: String) -> Option<f64> {
     tauri::async_runtime::spawn_blocking(move || crate::netstat::icmp_ping(&host, 1000))

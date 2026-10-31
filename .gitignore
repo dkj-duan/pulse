@@ -27,3 +27,6 @@ dist-ssr
 backend/target/
 backend/gen/schemas/
 .zcode/
+
+# updater 私钥(绝不能入库)
+backend/keys/pulse.key

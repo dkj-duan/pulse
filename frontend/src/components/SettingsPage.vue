@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { AlertEntry, StaticInfo } from "../types";
 import { DEFAULT_ALERT_CONFIG, loadAlertConfig, loadWidgetCfg, saveAlertConfig, saveWidgetCfg, WIDGET_ITEMS } from "../store";
@@ -72,6 +73,67 @@ const staticInfo = ref<StaticInfo | null>(null);
 const message = ref("");
 
 const alertCfg = reactive({ ...DEFAULT_ALERT_CONFIG });
+
+/* 应用内更新 */
+const UPDATE_ENDPOINT_KEY = "pulse-update-endpoint";
+const updateUrl = ref(localStorage.getItem(UPDATE_ENDPOINT_KEY) ?? "");
+const updateState = ref<"idle" | "checking" | "available" | "uptodate" | "downloading" | "error">("idle");
+const updateInfo = ref<{ version: string; notes: string } | null>(null);
+const updateProgress = ref(0);
+const updateError = ref("");
+
+async function checkUpdates(): Promise<void> {
+  if (updateState.value === "checking" || updateState.value === "downloading") return;
+  const endpoint = updateUrl.value.trim();
+  if (!endpoint) {
+    updateState.value = "error";
+    updateError.value = "请先填写更新源地址(latest.json 的完整 URL)";
+    return;
+  }
+  localStorage.setItem(UPDATE_ENDPOINT_KEY, endpoint);
+  updateState.value = "checking";
+  updateError.value = "";
+  try {
+    const meta = await invoke<{ version: string; notes: string; currentVersion: string } | null>(
+      "check_updates",
+      { endpoint }
+    );
+    if (meta) {
+      updateInfo.value = { version: meta.version, notes: meta.notes };
+      updateState.value = "available";
+    } else {
+      updateInfo.value = null;
+      updateState.value = "uptodate";
+    }
+  } catch (e) {
+    updateState.value = "error";
+    updateError.value = String(e);
+  }
+}
+
+const updateBtnLabel = computed(() =>
+  updateState.value === "downloading" ? `下载中 ${updateProgress.value}%` : "下载并安装"
+);
+
+async function installUpdate(): Promise<void> {
+  if (updateState.value !== "available") return;
+  updateState.value = "downloading";
+  updateProgress.value = 0;
+  try {
+    await invoke("install_update");
+    // 安装成功即重启,不会走到这里
+  } catch (e) {
+    updateState.value = "error";
+    updateError.value = String(e);
+  }
+}
+
+onMounted(() => {
+  void listen<{ downloaded: number; total: number | null }>("update-progress", (e) => {
+    const total = e.payload.total ?? 0;
+    updateProgress.value = total > 0 ? Math.min(100, Math.round((e.payload.downloaded / total) * 100)) : 0;
+  });
+});
 
 /* 告警记录 */
 const alertLog = ref<AlertEntry[]>([]);
@@ -435,6 +497,32 @@ function updateAlert(): void {
     <section class="group">
       <h3 class="group-title">关于</h3>
       <div class="panel">
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">检查更新</div>
+            <div class="row-desc">填写更新源(latest.json 完整 URL)后检查;安装完成会自动重启</div>
+            <div class="update-row">
+              <input
+                v-model="updateUrl"
+                type="text"
+                class="mono"
+                placeholder="https://your-server/pulse/latest.json"
+              />
+              <button class="btn" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkUpdates">
+                {{ updateState === "checking" ? "检查中…" : "检查更新" }}
+              </button>
+            </div>
+            <div v-if="updateState === 'uptodate'" class="update-state ok">已是最新版本</div>
+            <div v-else-if="updateState === 'available'" class="update-state ok">
+              发现新版本 v{{ updateInfo?.version }}
+              <span v-if="updateInfo?.notes" class="update-notes">{{ updateInfo.notes }}</span>
+              <button class="btn" @click="installUpdate">{{ updateBtnLabel }}</button>
+            </div>
+            <div v-else-if="updateState === 'error'" class="update-state err">{{ updateError }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
         <div class="kv"><span>应用</span><b>Pulse · 系统监控</b></div>
         <div class="kv"><span>版本</span><b>{{ staticInfo?.appVersion ?? "0.1.0" }}</b></div>
         <div class="kv"><span>技术栈</span><b>Tauri 2 · Rust · Vue 3 · ECharts</b></div>
@@ -643,6 +731,48 @@ function updateAlert(): void {
   font-size: 12px;
   text-align: center;
   padding: 18px 0;
+}
+.update-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.update-row input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text-1);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  padding: 4px 8px;
+  outline: none;
+}
+.update-row input:focus {
+  border-color: var(--accent);
+  background: var(--bg-panel);
+}
+.update-state {
+  margin-top: 8px;
+  font-size: 12px;
+}
+.update-state.ok {
+  color: var(--green);
+}
+.update-state.err {
+  color: var(--red);
+  overflow-wrap: anywhere;
+}
+.update-notes {
+  display: block;
+  margin: 4px 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+.update-state .btn {
+  margin-left: 8px;
 }
 .kv {
   display: flex;
