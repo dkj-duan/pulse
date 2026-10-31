@@ -304,6 +304,16 @@ pub fn get_netstat_connections() -> Vec<ConnInfo> {
     crate::netstat::get_connections()
 }
 
+#[tauri::command]
+pub fn get_services() -> Vec<crate::services::ServiceInfo> {
+    crate::services::get_services()
+}
+
+#[tauri::command]
+pub fn control_service(name: String, action: String) -> Result<(), String> {
+    crate::services::control_service(&name, &action)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SampleConfig {

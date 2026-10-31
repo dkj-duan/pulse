@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import OverviewPage from "./components/OverviewPage.vue";
 import ProcessPage from "./components/ProcessPage.vue";
+import ServicesPage from "./components/ServicesPage.vue";
 import NetstatPage from "./components/NetstatPage.vue";
 import StartupPage from "./components/StartupPage.vue";
 import HistoryPage from "./components/HistoryPage.vue";
@@ -10,7 +11,7 @@ import SettingsPage from "./components/SettingsPage.vue";
 import { initStore } from "./store";
 import { setMode, theme } from "./theme";
 
-type Page = "overview" | "process" | "netstat" | "startup" | "history" | "settings";
+type Page = "overview" | "process" | "services" | "netstat" | "startup" | "history" | "settings";
 
 const page = ref<Page>("overview");
 const contentEl = ref<HTMLElement>();
@@ -25,6 +26,11 @@ const navs: { id: Page; label: string; icon: string }[] = [
     id: "process",
     label: "进程",
     icon: "M4 6 h16 M4 12 h16 M4 18 h10",
+  },
+  {
+    id: "services",
+    label: "服务",
+    icon: "M4 4 h16 v6 h-16 z M4 14 h16 v6 h-16 z M6.8 7 h0.01 M6.8 17 h0.01",
   },
   {
     id: "netstat",
@@ -54,6 +60,7 @@ const themeIdx = computed(() => ["auto", "light", "dark"].indexOf(theme.mode));
 const pageComps = {
   overview: OverviewPage,
   process: ProcessPage,
+  services: ServicesPage,
   netstat: NetstatPage,
   startup: StartupPage,
   history: HistoryPage,

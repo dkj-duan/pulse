@@ -5,6 +5,7 @@ mod icons;
 mod netstat;
 mod ntutil;
 mod sampler;
+mod services;
 mod startup;
 mod winlist;
 
@@ -144,6 +145,8 @@ pub fn run() {
             commands::get_startup_items,
             commands::set_startup_enabled,
             commands::get_netstat_connections,
+            commands::get_services,
+            commands::control_service,
             commands::set_widget_visible,
             commands::is_widget_visible,
             commands::ping_latency,
