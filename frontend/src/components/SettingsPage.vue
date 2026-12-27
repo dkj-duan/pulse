@@ -4,12 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { applyProfile, BAR_ITEM_CANDIDATES, PROFILES, settingsState, updateSettings, WIDGET_ITEMS } from "../store/settings";
-import { latest, staticInfo } from "../store/telemetry";
+import { latest, staticInfo, widgetVisible as visible } from "../store/telemetry";
 import { pushToast } from "../store/toast";
 import { i18n, t } from "../i18n";
 import { fmtBytes } from "../utils";
-import type { AlertConfig, DataDirInfo, Locale, ThemeMode, UpdateMeta, WidgetMode } from "../types";
+import type { AlertConfig, DataDirInfo, Locale, ThemeMode, UpdateMeta } from "../types";
 import Seg from "./Seg.vue";
+import WidgetStudio from "./widget/WidgetStudio.vue";
 
 const cfg = computed(() => settingsState.data);
 const autoProfile = computed(() => cfg.value.autoProfile);
@@ -48,9 +49,6 @@ const locales: { value: Locale; label: string }[] = [
 const themes = computed(() => (["auto", "light", "dark"] as ThemeMode[]).map(value => ({
   value, label: t("set.theme." + value),
 })));
-const modes = computed(() => (["card", "pill", "bar"] as WidgetMode[]).map(value => ({
-  value, label: t("set.widgetMode." + value),
-})));
 const widgetSwitches = [
   ["clickThrough", "set.widgetClickThrough"], ["locked", "set.widgetLocked"], ["showSpark", "set.widgetSpark"],
 ] as const;
@@ -61,8 +59,32 @@ const sliders = [
 
 const error = ref("");
 function report(e: unknown) { error.value = String(e); }
+const directory = ref<HTMLElement>();
+const currentSection = ref(sections[0]);
+let viewport: HTMLElement | null;
+let sectionElements: HTMLElement[] = [];
+let observer: ResizeObserver | undefined;
+
+function updateSection() {
+  if (!viewport || !directory.value) return;
+  const cutoff = directory.value.getBoundingClientRect().bottom + 18;
+  const atEnd = viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+  const index = atEnd ? sections.length - 1 : sectionElements.filter(el => el.getBoundingClientRect().top <= cutoff).length - 1;
+  currentSection.value = sections[Math.max(0, index)];
+}
+onMounted(() => {
+  viewport = directory.value?.closest(".content") ?? null;
+  sectionElements = Array.from(directory.value?.parentElement?.querySelectorAll<HTMLElement>(".page-body > section") ?? []);
+  viewport?.addEventListener("scroll", updateSection, { passive: true });
+  observer = new ResizeObserver(updateSection);
+  sectionElements.forEach(el => observer?.observe(el));
+});
+onBeforeUnmount(() => {
+  viewport?.removeEventListener("scroll", updateSection);
+  observer?.disconnect();
+});
 function jump(section: string) {
-  document.getElementById("settings-" + section)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  document.getElementById("settings-" + section)?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
 }
 
 // 后端每次写入都会返回整份配置，串行提交避免旧响应覆盖新的操作。
@@ -101,6 +123,18 @@ function toggleItem(group: ItemGroup, key: string) {
     if (itemDisabled(group, key)) return;
     const current = widget.value[group.key];
     const items = current.includes(key) ? current.filter(k => k !== key) : [...current, key];
+    await updateSettings({ widget: { [group.key]: items } });
+  });
+}
+const currentGroups = computed(() => itemGroups.filter(group =>
+  widget.value.mode === (group.key === "items" ? "card" : "bar")));
+function moveItem(group: ItemGroup, key: string, by: number) {
+  return enqueue(async () => {
+    const items = [...widget.value[group.key]];
+    const index = items.indexOf(key);
+    if (index < 0 || !items[index + by]) return;
+    items.splice(index, 1);
+    items.splice(index + by, 0, key);
     await updateSettings({ widget: { [group.key]: items } });
   });
 }
@@ -154,23 +188,9 @@ async function changeThreshold(key: Threshold, e: Event) {
   input.value = String(alert.value[key]);
 }
 
-const visible = ref<boolean>();
 const togglingWidget = ref(false);
-let widgetTimer: number;
-let visibilityId = 0;
-async function syncWidget() {
-  if (document.hidden || togglingWidget.value) return;
-  const id = ++visibilityId;
-  try {
-    const value = await invoke<boolean>("is_widget_visible");
-    if (id === visibilityId) visible.value = value;
-  } catch (e) {
-    if (visible.value == null) report(e);
-  }
-}
 async function toggleWidget() {
   const next = !visible.value;
-  visibilityId++;
   togglingWidget.value = true;
   try {
     await invoke("set_widget_visible", { visible: next });
@@ -283,37 +303,36 @@ async function install() {
 onMounted(() => {
   void invoke<boolean>("get_autostart").then(v => { autostart.value = v; }).catch(report);
   void invoke<DataDirInfo>("get_data_dir").then(v => { dir.value = v; }).catch(report);
-  void syncWidget();
-  widgetTimer = window.setInterval(syncWidget, 2000);
-  document.addEventListener("visibilitychange", syncWidget);
 });
 onBeforeUnmount(() => {
-  visibilityId++;
-  window.clearInterval(widgetTimer);
-  document.removeEventListener("visibilitychange", syncWidget);
   unlisten?.();
   unlisten = undefined;
 });
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page">
     <header class="toolbar">
       <h1>{{ t("set.title") }}</h1>
-      <nav>
-        <button v-for="section in sections" :key="section" class="btn ghost" @click="jump(section)">
+      <span class="t-sub">{{ t("set.sec." + currentSection) }}</span>
+    </header>
+    <nav ref="directory" class="subbar" :aria-label="t('set.title')">
+      <div class="directory">
+        <button v-for="section in sections" :key="section" class="btn ghost"
+          :class="{ 'is-active': currentSection === section }" :aria-current="currentSection === section ? 'location' : undefined"
+          @click="jump(section)">
           {{ t("set.sec." + section) }}
         </button>
-      </nav>
+      </div>
+    </nav>
+    <div class="page-body rise">
       <div v-if="error" class="err-banner" role="alert">
         {{ error }} <button class="btn" @click="error = ''">{{ t("common.close") }}</button>
       </div>
-    </header>
-    <div class="page-body rise">
       <section id="settings-profile" class="card">
         <h2>{{ t("set.sec.profile") }}</h2>
         <div class="profiles">
-          <button v-for="p in PROFILES" :key="p.id" class="profile" :aria-pressed="cfg.activeProfile === p.id"
+          <button v-for="p in PROFILES" :key="p.id" class="btn profile" :class="{ 'is-active': cfg.activeProfile === p.id }" :aria-pressed="cfg.activeProfile === p.id"
             @click="switchProfile(p)">
             <span>
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -379,20 +398,18 @@ onBeforeUnmount(() => {
       </section>
 
       <section id="settings-widget" class="card">
-        <h2>{{ t("set.sec.widget") }}</h2>
-        <div class="row">
-          {{ t("set.widgetShow") }}
+        <div class="row widget-heading">
+          <h2>{{ t("set.sec.widget") }}</h2>
+          <span>{{ t("set.widgetShow") }}</span>
           <button class="switch" :class="{ on: visible }" role="switch" :aria-label="t('set.widgetShow')"
             :aria-checked="!!visible" :disabled="togglingWidget || visible == null" @click="toggleWidget">
             <span class="knob"></span>
           </button>
         </div>
-        <div class="row">
-          {{ t("set.widgetMode") }}
-          <Seg :model-value="widget.mode" :options="modes" @update:model-value="save({ widget: { mode: $event } })" />
-        </div>
+        <WidgetStudio :cfg="{ ...widget, ...preview }" @change="save({ widget: $event })" />
         <div class="switches">
-          <div v-for="[key, label] in widgetSwitches" :key="key" class="row">
+          <div v-for="[key, label] in widgetSwitches" v-show="key !== 'showSpark' || ['pill', 'card'].includes(widget.mode)"
+            :key="key" class="row">
             {{ t(label) }}
             <button class="switch" :class="{ on: widget[key] }" role="switch" :aria-checked="widget[key]" :aria-label="t(label)"
               @click="save({ widget: { [key]: !widget[key] } })"><span class="knob"></span></button>
@@ -402,38 +419,41 @@ onBeforeUnmount(() => {
         <div class="split">
           <label v-for="s in sliders" :key="s.key" class="row">
             {{ t(s.label) }}
-            <input type="range" :min="s.min" :max="s.max" step="0.01" :value="preview[s.key] ?? widget[s.key]"
+            <input type="range" :disabled="s.key === 'opacity' && widget.surface === 'solid'" :min="s.min" :max="s.max" step="0.01" :value="s.key === 'opacity' && widget.surface === 'solid' ? 1 : (preview[s.key] ?? widget[s.key])"
               @input="slide(s.key, $event)" />
-            <output class="mono">{{ Math.round((preview[s.key] ?? widget[s.key]) * 100) }}%</output>
+            <output class="mono">{{ s.key === 'opacity' && widget.surface === 'solid' ? 100 : Math.round((preview[s.key] ?? widget[s.key]) * 100) }}%</output>
           </label>
         </div>
-        <small class="wheel-hint">
+        <small v-if="widget.surface !== 'solid'" class="wheel-hint">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
             <rect x="3.5" y="1" width="9" height="14" rx="4.5" /><path d="M8 4v3" />
           </svg>
           {{ t("set.widgetWheelHint") }}
         </small>
-        <label class="row">
+        <label v-if="currentGroups.some(g => widget[g.key].includes('ping'))" class="row">
           {{ t("set.widgetPingHost") }}
           <input class="search mono" :value="widget.pingHost" @change="saveHost" @keydown.enter="($event.target as HTMLInputElement).blur()" />
         </label>
-        <div v-for="group in itemGroups" :key="group.key" class="item-group" role="group" :aria-label="t(group.label)">
+        <div v-for="group in currentGroups" :key="group.key" class="item-group" role="group" :aria-label="t(group.label)">
           {{ t(group.label) }}
           <span v-if="group.key === 'barItems'" class="badge mono" :class="{ accent: widget.mode === 'bar' }" aria-live="polite">
             {{ widget.barItems.length }} / {{ group.max }}
           </span>
           <div class="chips">
-            <button v-for="item in group.options" :key="item.key" class="btn"
-              :aria-pressed="widget[group.key].includes(item.key)"
-              :disabled="itemDisabled(group, item.key)"
-              :title="itemDisabled(group, item.key) && group.key === 'barItems' ? t(group.label) : undefined"
-              @click="toggleItem(group, item.key)">
-              <span v-if="group.key === 'barItems' && widget.barItems.includes(item.key)" aria-hidden="true" class="mono">
-                {{ widget.barItems.indexOf(item.key) + 1 }}
-              </span>
-              <span v-else aria-hidden="true">{{ widget[group.key].includes(item.key) ? "✓" : "+" }}</span>
-              {{ t(item.labelKey) }}
-            </button>
+            <div v-for="(key, index) in widget[group.key]" :key="key" class="chosen">
+              <button :disabled="!index" :title="t('set.moveLeft')" :aria-label="t('set.moveLeft') + ' ' + t('w.item.' + key)"
+                @click="moveItem(group, key, -1)">‹</button>
+              <button :disabled="itemDisabled(group, key)" aria-pressed="true" @click="toggleItem(group, key)">
+                {{ t('w.item.' + key) }} <span aria-hidden="true">×</span>
+              </button>
+              <button :disabled="index === widget[group.key].length - 1" :title="t('set.moveRight')"
+                :aria-label="t('set.moveRight') + ' ' + t('w.item.' + key)" @click="moveItem(group, key, 1)">›</button>
+            </div>
+          </div>
+          <div class="chips">
+            <button v-for="item in group.options.filter(o => !widget[group.key].includes(o.key))"
+              :key="item.key" class="btn" aria-pressed="false" :disabled="itemDisabled(group, item.key)"
+              @click="toggleItem(group, item.key)">+ {{ t(item.labelKey) }}</button>
           </div>
         </div>
       </section>
@@ -538,7 +558,7 @@ onBeforeUnmount(() => {
             <button class="btn primary" :disabled="installing" @click="install">{{ t("set.installUpdate") }}</button>
           </div>
           <div v-if="installing" class="bar-track" role="progressbar" :aria-valuenow="total ? progress : undefined">
-            <div class="bar-fill" :class="{ unknown: !total }" :style="{ width: (total ? progress : 30) + '%' }"></div>
+            <div class="bar-fill" :class="{ unknown: !total }" :style="total ? { transform: `scaleX(${progress / 100})` } : undefined"></div>
           </div>
           <p v-if="update.notes" class="selectable">{{ update.notes }}</p>
           <small>{{ zh ? "安装完成后 Pulse 将自动重启。" : "Pulse restarts after installation." }}</small>
@@ -549,37 +569,49 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.toolbar { flex-wrap: wrap; gap: 6px 12px; }
-nav { display: flex; flex-wrap: wrap; margin-left: auto; gap: 2px; }
-nav .btn { font-size: 11px; padding: 4px 7px; }
-.err-banner { margin: 0; width: 100%; overflow-wrap: anywhere; }
-.page-body { display: grid; gap: 12px; max-width: 1250px; margin: auto; padding-bottom: 56px; }
-section { scroll-margin-top: 86px; font-size: 12.5px; }
-h2 { margin: 0 0 6px; display: flex; gap: 9px; align-items: center; font-weight: 600; font-size: 14px; }
-small { display: block; font-size: 11px; color: var(--text-2); margin-top: 5px; line-height: 1.45; }
+nav { position: sticky; top: var(--toolbar-h); z-index: 7; }
+.directory { width: min(100%, 960px); margin: 0 auto; display: flex; gap: 4px; }
+.directory .btn { flex: 1 0 auto; padding-inline: 7px; }
+.err-banner { position: sticky; top: calc(var(--toolbar-h) + var(--subbar-h) + 8px); z-index: 4; margin: 0; overflow-wrap: anywhere; background: var(--bg-elevated); }
+.page-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  max-width: calc(960px + 2 * var(--page-pad-x));
+  margin: auto;
+}
+section { scroll-margin-top: calc(var(--toolbar-h) + var(--subbar-h) + var(--page-pad-y)); font-size: 12.5px; }
+h2 { margin: 0 0 6px; display: flex; gap: 9px; align-items: center; font-weight: 600; font-size: var(--title-card); min-height: var(--ctrl-h-sm); }
+small { display: block; font-size: var(--caption); color: var(--text-3); margin-top: 4px; line-height: 1.45; }
 .profiles, .split, .switches, .rules { display: grid; gap: 10px; }
 .profiles { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 12px 0; }
-.profile { background: var(--bg-inset); border: 1px solid var(--line); border-radius: 7px; color: var(--text-1); font: inherit; text-align: left; padding: 12px; transition: background var(--t-fast), border-color var(--t-fast), transform var(--t-fast) var(--ease); }
-.profile:hover { border-color: var(--line-strong); }
-.profile:active { transform: scale(0.97); }
+.profile {
+  display: block;
+  height: auto;
+  white-space: normal;
+  background: var(--bg-inset);
+  border-color: var(--line);
+  font: inherit;
+  text-align: left;
+  padding: 12px;
+}
 .profile span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 .profile svg { width: 18px; height: 18px; }
 .profile i { font-style: normal; margin-left: auto; }
-.profile small { min-height: 2.9em; margin-top: 8px; }
-.profile[aria-pressed="true"], .chips .btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
-.auto-panel { padding: 0 12px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-inset); }
+.profile small { font-family: var(--font-ui); min-height: 2.9em; margin-top: 8px; }
+.auto-panel { padding: 0 12px 9px; border: 1px solid var(--line); border-radius: var(--radius-ctrl); background: var(--bg-inset); }
 .auto-panel fieldset { border: 0; margin: 0; padding: 0; min-width: 0; transition: opacity var(--t-med) var(--ease); }
 .auto-panel fieldset:disabled { opacity: 0.55; }
 .auto-panel .switch:disabled { opacity: 1; }
 .gpu { max-width: 65%; text-overflow: ellipsis; }
 .split, .rules { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .switches { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.split, .switches { gap: 30px; }
-.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; }
-.row:last-child { padding-bottom: 3px; }
+.split, .switches { gap: 24px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 10px 0; }
+.row:last-child { padding-bottom: 6px; }
 .row + .row, .switches, .split, .item-group, .split + .row { border-top: 1px solid var(--line); }
 .split .row, .switches .row { border: none; padding: 11px 0; }
-.row > div:first-child { margin-right: auto; }
+.row > div:first-child:not(.seg) { margin-right: auto; }
 .search.mono { font-family: var(--font-mono); }
 input[type="range"] { accent-color: var(--accent); min-width: 60px; flex: 1; max-width: 220px; margin-left: auto; }
 output { width: 4ch; text-align: right; }
@@ -589,15 +621,36 @@ output { width: 4ch; text-align: right; }
 .item-group + .item-group { margin-top: 14px; }
 .item-group .badge { margin-left: 6px; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
-.chips .btn:disabled[aria-pressed="true"] { opacity: 1; }
+.widget-heading { padding-top: 0; }
+.widget-heading h2 { margin: 0 auto 0 0; }
+.chosen {
+  height: var(--ctrl-h);
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.chosen button {
+  background: transparent;
+  font: inherit;
+  border: 0;
+  padding: 4px 3px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.chosen button:not([aria-pressed]) { padding: 0 7px; font-size: 17px; }
+.chosen button:disabled:not([aria-pressed]), .chosen button:disabled span { opacity: 0.3; }
+.chosen button:enabled:hover, .chosen button:focus-visible { background: var(--bg-active); }
+
 .chips .btn:disabled[aria-pressed="false"] { color: var(--text-2); cursor: not-allowed; }
 .chips span { display: inline-block; width: 10px; }
 @media (prefers-reduced-motion: no-preference) {
   .profile i, .chips [aria-pressed="true"] span { animation: picked var(--t-med) var(--ease); }
   @keyframes picked { from { opacity: 0; transform: scale(0.6); } }
 }
-.rule, .update { background: var(--bg-inset); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
-.rule .row, .update .row { padding: 0 0 10px; }
+.rule, .update { background: var(--bg-inset); border: 1px solid var(--line); border-radius: var(--radius-ctrl); padding: 10px 12px; }
+.rule .row, .update .row { min-height: 0; padding: 0 0 10px; }
 .thresholds, .thresholds label { display: flex; align-items: center; color: var(--text-2); gap: 7px; }
 .thresholds { gap: 18px; }
 .thresholds input { width: 84px; padding: 4px 5px; background: var(--bg-panel); }
@@ -605,7 +658,7 @@ output { width: 4ch; text-align: right; }
 .kbd { font-size: 11.5px; padding: 3px 8px; color: var(--text-2); }
 .update p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bar-fill { background: var(--accent); }
-.unknown { animation: loading calc(var(--t-slow) * 3) var(--ease) infinite alternate; }
+.unknown { width: 30%; animation: loading calc(var(--t-slow) * 3) var(--ease) infinite alternate; }
 @keyframes loading { to { transform: translateX(233%); } }
 @media (max-width: 1100px) {
   .profile { padding: 10px; }

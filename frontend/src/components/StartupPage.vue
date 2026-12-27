@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { StartupItem } from "../types";
 import { i18n, t } from "../i18n";
+import SearchField from "./common/SearchField.vue";
 import Seg from "./Seg.vue";
 
 function parseItem(item: StartupItem) {
@@ -47,7 +48,7 @@ async function refresh() {
     items.value = list.map(parseItem);
     const paths = [...new Set(items.value.map(i => i.path).filter(p => p && !icons.has(p)))];
     if (paths.length) {
-      void invoke<Record<string, string | null>>("get_icons", { paths }).then(result => {
+      void invoke<Record<string, string | null>>("get_icons", { paths, large: true }).then(result => {
         for (const [path, icon] of Object.entries(result)) icons.set(path, icon);
       }).catch(() => {}); // 提取失败时显示首字母
     }
@@ -86,20 +87,20 @@ async function locate(path: string) {
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page workbench">
     <header class="toolbar">
-      <div>
-        <h1>{{ t("start.title") }}</h1>
-        <div class="t-sub mono">{{ summary }}</div>
-      </div>
+      <h1>{{ t("start.title") }}</h1>
+      <span class="t-sub mono">{{ summary }}</span>
       <div class="t-right">
-        <Seg v-model="filter" :options="filters" />
-        <input v-model="search" class="search" type="search" :placeholder="t('start.searchPlaceholder')" />
         <button class="btn" :disabled="loading || !!pending" @click="refresh">{{ t("common.refresh") }}</button>
       </div>
     </header>
+    <div class="subbar">
+      <Seg v-model="filter" :options="filters" />
+      <SearchField v-model="search" :placeholder="t('start.searchPlaceholder')" />
+    </div>
 
-    <div class="page-body">
+    <div class="page-body rise">
       <div v-if="error" class="err-banner" role="alert">
         {{ error }} <button class="btn" @click="error = ''">{{ t("common.close") }}</button>
       </div>
@@ -130,7 +131,7 @@ async function locate(path: string) {
                 <strong>{{ item.prefix }}</strong>{{ item.args }}
               </td>
               <td>
-                <button class="btn" :disabled="!item.path" :title="item.path" @click="locate(item.path)">
+                <button class="btn sm" :disabled="!item.path" :title="item.path" @click="locate(item.path)">
                   {{ t("common.openLocation") }}
                 </button>
               </td>
@@ -151,19 +152,9 @@ async function locate(path: string) {
 </template>
 
 <style scoped>
-.toolbar { flex-wrap: wrap; gap: 8px; }
-.toolbar .search { width: clamp(150px, 18vw, 245px); }
-.table-card { padding: 0; overflow-x: hidden; overflow-y: auto; }
-table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 12px; }
-th, td { padding: 9px 12px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
-th { position: sticky; top: 0; z-index: 1; background: var(--bg-inset); color: var(--text-2); font-size: 11px; font-weight: 500; }
-tbody tr:last-child td { border-bottom: none; }
-tbody tr:hover { background: var(--bg-hover); }
-.empty { padding: 36px; text-align: center; color: var(--text-3); }
-.row-move, .row-enter-active, .row-leave-active { transition: transform var(--t-med) var(--ease), opacity var(--t-fast); }
-.row-enter-from, .row-leave-to { opacity: 0; }
-.row-leave-active { position: absolute; pointer-events: none; }
-.table-card { max-height: calc(100vh - 175px); }
+td:nth-last-child(-n+2), th:nth-last-child(-n+2) { text-align: right; }
+td .btn { min-width: 104px; }
+p.t-sub { flex: none; margin: 10px 0 0; }
 .app-name { display: flex; align-items: center; gap: 9px; font-weight: 500; }
 .clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .initial, img { width: 21px; height: 21px; flex: none; }

@@ -1,47 +1,45 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::sync::Mutex;
 
 use base64::Engine as _;
 
 /// 缓存上限：覆盖常见可见应用进程，避免长期驻留过多 Base64 PNG
-const CACHE_CAP: usize = 256;
+const CACHE_CAP: usize = 128;
 
-static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+type CachedIcon = (String, bool, Option<String>);
+static CACHE: Mutex<VecDeque<CachedIcon>> = Mutex::new(VecDeque::new());
 
 #[tauri::command]
-pub fn get_icons(paths: Vec<String>) -> HashMap<String, Option<String>> {
-    let mut guard = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() > CACHE_CAP {
-        map.clear();
-    }
-
-    let mut out: HashMap<String, Option<String>> = HashMap::new();
-    let mut missing: Vec<String> = Vec::new();
-    for p in &paths {
-        match map.get(p) {
-            Some(v) => {
-                out.insert(p.clone(), v.clone());
-            }
-            None => missing.push(p.clone()),
+pub fn get_icons(paths: Vec<String>, large: Option<bool>) -> HashMap<String, Option<String>> {
+    let large = large.unwrap_or(false);
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut out = HashMap::with_capacity(paths.len());
+    for path in paths {
+        if out.contains_key(&path) {
+            continue;
         }
-    }
-    for p in missing {
-        let v = extract_and_encode(&p);
-        map.insert(p.clone(), v.clone());
-        out.insert(p, v);
+        let value = if let Some(i) = cache.iter().position(|(p, l, _)| p == &path && *l == large) {
+            cache.remove(i).unwrap().2
+        } else {
+            if cache.len() == CACHE_CAP {
+                cache.pop_front();
+            }
+            extract_and_encode(&path, large)
+        };
+        cache.push_back((path.clone(), large, value.clone()));
+        out.insert(path, value);
     }
     out
 }
 
 #[cfg(windows)]
-fn extract_and_encode(exe: &str) -> Option<String> {
+fn extract_and_encode(exe: &str, large: bool) -> Option<String> {
     use windows_sys::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, DIB_RGB_COLORS,
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+        GetObjectW, ReleaseDC,
     };
-    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
     unsafe {
@@ -135,6 +133,14 @@ fn extract_and_encode(exe: &str) -> Option<String> {
         }
 
         let img = image::RgbaImage::from_raw(w, h, buf)?;
+        // 列表实际显示 18px，16px Shell 小图放大会模糊。高分辨率源图先缩至
+        // 24px，检查器和启动项使用 32px，避免高 DPI 下缓存超大位图。
+        let side = if large { 32 } else { 24 };
+        let img = if w > side || h > side {
+            image::imageops::resize(&img, side, side, image::imageops::FilterType::Lanczos3)
+        } else {
+            img
+        };
         let mut png: Vec<u8> = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .ok()?;
@@ -144,6 +150,6 @@ fn extract_and_encode(exe: &str) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn extract_and_encode(_exe: &str) -> Option<String> {
+fn extract_and_encode(_exe: &str, _large: bool) -> Option<String> {
     None
 }

@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 const props = defineProps<{
   modelValue: T;
-  options: { value: T; label: string }[];
+  options: { value: T; label: string; swatch?: string }[];
 }>();
 const emit = defineEmits<{ (e: "update:modelValue", v: T): void }>();
 
@@ -31,11 +31,11 @@ onMounted(() => {
   }
 });
 onBeforeUnmount(() => ro?.disconnect());
-watch(() => [props.modelValue, props.options], () => nextTick(measure), { deep: true });
+watch(() => [props.modelValue, props.options], measure, { flush: "post" });
 </script>
 
 <template>
-  <div ref="wrapEl" class="seg">
+  <div ref="wrapEl" class="seg" role="group">
     <span
       v-show="thumb.show"
       class="seg-thumb"
@@ -47,9 +47,22 @@ watch(() => [props.modelValue, props.options], () => nextTick(measure), { deep: 
       :key="String(o.value)"
       type="button"
       :class="{ active: modelValue === o.value }"
+      :aria-pressed="modelValue === o.value"
       @click="emit('update:modelValue', o.value)"
     >
-      {{ o.label }}
+      <i v-if="o.swatch" aria-hidden="true" class="swatch" :style="{ background: o.swatch }" />{{ o.label }}
     </button>
   </div>
 </template>
+
+<style scoped>
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+}
+</style>

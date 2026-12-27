@@ -52,70 +52,105 @@ fn nt_call(pid: u32, name: &[u8]) -> Result<(), String> {
     })
 }
 
-/// 每进程专用工作集(任务管理器默认「内存」列口径)。
-/// NtQuerySystemInformation(SystemProcessInformation) 一次拿全,WorkingSetPrivateSize
-/// 在 windows-sys 的结构体里是保留区,按 x64 ABI 偏移(入口 +8)读取。
-#[cfg(windows)]
-pub fn private_working_sets() -> std::collections::HashMap<u32, u64> {
-    use std::collections::HashMap;
-    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
-    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
-    const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5; // SystemProcessInformation
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820;
+/// Windows 10+ 的 SystemProcessInformation 在每个线程数组后附带
+/// SYSTEM_PROCESS_INFORMATION_EXTENSION，其前缀为 PROCESS_DISK_COUNTERS。
+/// 只取文件系统归属的磁盘字节。GetProcessIoCounters 还包含管道、设备等流量。
+#[derive(Clone, Copy, Default)]
+pub struct ProcessCounters {
+    pub private_bytes: u64,
+    #[cfg(windows)]
+    pub created: u64,
+    #[cfg(windows)]
+    pub disk: Option<(u64, u64)>,
+}
 
-    let mut map: HashMap<u32, u64> = HashMap::new();
-    let mut len: usize = 1 << 20;
+#[cfg(windows)]
+fn decode_processes(bytes: &[u8]) -> std::collections::HashMap<u32, ProcessCounters> {
+    use windows_sys::Win32::System::WindowsProgramming::{
+        SYSTEM_PROCESS_INFORMATION as Process, SYSTEM_THREAD_INFORMATION as Thread,
+    };
+    let mut map = std::collections::HashMap::new();
+    let mut rest = bytes;
+    while rest.len() >= size_of::<Process>() {
+        // SAFETY: 已检查固定头长度；内核返回的条目不保证与 Vec<u8> 对齐。
+        let entry = unsafe { rest.as_ptr().cast::<Process>().read_unaligned() };
+        let next = entry.NextEntryOffset as usize;
+        let len = if next == 0 { rest.len() } else { next };
+        if len < size_of::<Process>() || len > rest.len() {
+            break;
+        }
+        let pid = entry.UniqueProcessId as usize;
+        if pid != 0
+            && let Ok(pid) = u32::try_from(pid)
+        {
+            let record = &rest[..len];
+            let field = |at: usize| u64::from_ne_bytes(record[at..at + 8].try_into().unwrap());
+            let threads = (entry.NumberOfThreads as usize).saturating_mul(size_of::<Thread>());
+            let ext = size_of::<Process>().saturating_add(threads);
+            // 旧系统可能紧跟 ImageName，不能把名称当成计数。Win10 扩展至少 0xd8 字节。
+            let name = (entry.ImageName.Buffer as usize).saturating_sub(record.as_ptr() as usize);
+            let disk = (len.saturating_sub(ext) >= 0xd8
+                && (entry.ImageName.Buffer.is_null()
+                    || (name <= len && name.saturating_sub(ext) >= 0xd8)))
+                .then(|| (field(ext), field(ext + 8)));
+            map.insert(
+                pid,
+                ProcessCounters {
+                    private_bytes: field(8),
+                    created: field(32),
+                    disk,
+                },
+            );
+        }
+        if next == 0 {
+            break;
+        }
+        rest = &rest[next..];
+    }
+    map
+}
+
+#[cfg(windows)]
+pub fn process_counters() -> std::collections::HashMap<u32, ProcessCounters> {
+    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+    const SYSTEM_PROCESS_INFORMATION: i32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820;
+    let mut len = 1 << 20;
     loop {
         let mut buf = vec![0u8; len];
-        let mut need: u32 = 0;
+        let mut need = 0;
         let status = unsafe {
             NtQuerySystemInformation(
-                SYSTEM_PROCESS_INFORMATION_CLASS,
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr().cast(),
                 len as u32,
                 &mut need,
             )
         };
-        if status == 0 {
-            // 遍历链表:x64 ABI —— UniqueProcessId 在入口偏移 0x48,
-            // WorkingSetPrivateSize 在偏移 0x08(windows-sys 结构体该字段在保留区)
-            let mut off = 0usize;
-            while off + size_of::<SYSTEM_PROCESS_INFORMATION>() <= len {
-                let entry = unsafe {
-                    buf.as_ptr()
-                        .add(off)
-                        .cast::<SYSTEM_PROCESS_INFORMATION>()
-                        .read_unaligned()
-                };
-                let next = entry.NextEntryOffset as usize;
-                let pid = entry.UniqueProcessId as isize;
-                if pid > 0 && u32::try_from(pid).is_ok() {
-                    let pws = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off + 0x08) as *const i64)
-                    };
-                    if pws >= 0 {
-                        map.insert(pid as u32, pws as u64);
-                    }
-                }
-                if next == 0 {
-                    break;
-                }
-                off += next;
+        match status {
+            0 if need as usize <= len => return decode_processes(&buf[..need as usize]),
+            STATUS_INFO_LENGTH_MISMATCH if len < 64 << 20 => {
+                len = (need as usize).max(len * 2).min(64 << 20)
             }
-            return map;
+            _ => return Default::default(),
         }
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            len = (need as usize).max(len * 2);
-            continue;
-        }
-        return map;
     }
 }
 
 #[cfg(not(windows))]
-pub fn private_working_sets() -> std::collections::HashMap<u32, u64> {
-    std::collections::HashMap::new()
+pub fn process_counters() -> std::collections::HashMap<u32, ProcessCounters> {
+    Default::default()
 }
+
+#[cfg(windows)]
+pub fn trim_self() {
+    // 仅在启动稳定或窗口休眠时调用。伪句柄无需关闭，不扫描其他进程。
+    unsafe {
+        windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+#[cfg(not(windows))]
+pub fn trim_self() {}
 
 pub fn suspend_process(pid: u32) -> Result<(), String> {
     nt_call(pid, b"NtSuspendProcess\0")
@@ -217,9 +252,9 @@ pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
 pub fn trim_process_memory(pid: u32) -> Result<TrimMemoryResult, String> {
     with_process(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, |h| {
         let read = || {
-            private_working_sets()
+            process_counters()
                 .get(&pid)
-                .copied()
+                .map(|v| v.private_bytes)
                 .ok_or("读取专用工作集失败")
         };
         let before_bytes = read()?;
@@ -261,7 +296,10 @@ fn live_process_controls() {
     assert_eq!(mask & !system, 0);
     assert!(set_process_affinity(pid, 0).is_err());
     assert!(set_process_priority(pid, "invalid").is_err());
-    assert!(private_working_sets().contains_key(&pid));
+    let snapshot = process_counters();
+    let entry = &snapshot[&pid];
+    assert!(entry.private_bytes > 0 && entry.created > 0);
+    assert!(entry.disk.is_some());
 }
 
 #[cfg(windows)]

@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3205,6 +3205,8 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-updater",
  "url",
+ "webview2-com",
+ "windows-core 0.62.2",
  "windows-sys 0.59.0",
  "winreg 0.52.0",
 ]

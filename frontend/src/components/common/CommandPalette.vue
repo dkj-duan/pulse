@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import type { ConnInfo, PageId, ProcInfo, ProfileId, WidgetMode } from "../../types";
@@ -16,6 +16,7 @@ import {
   updateSettings,
 } from "../../store";
 import { fmtBytes, parsePort } from "../../utils";
+import DangerDialog from "./DangerDialog.vue";
 import { t } from "../../i18n";
 
 interface CmdItem {
@@ -31,8 +32,21 @@ interface CmdItem {
 const inputEl = ref<HTMLInputElement | null>(null);
 const query = ref("");
 const activeIdx = ref(0);
-const procs = ref<ProcInfo[]>([]);
-const conns = ref<ConnInfo[]>([]);
+const listEl = ref<HTMLElement>();
+const pending = shallowRef<CmdItem>();
+const executing = ref(false);
+async function confirmAction() {
+  if (!pending.value || executing.value) return;
+  executing.value = true;
+  try {
+    await pending.value.action();
+  } finally {
+    executing.value = false;
+    pending.value = undefined;
+  }
+}
+const procs = shallowRef<ProcInfo[]>([]);
+const conns = shallowRef<ConnInfo[]>([]);
 const loading = ref(false);
 
 async function fetchSnapshot(): Promise<void> {
@@ -42,6 +56,7 @@ async function fetchSnapshot(): Promise<void> {
       invoke<ProcInfo[]>("get_processes", { sortBy: "cpu", desc: true }),
       invoke<ConnInfo[]>("get_netstat_connections"),
     ]);
+    if (!navState.cmdOpen) return;
     procs.value = p;
     conns.value = c;
   } catch {
@@ -59,6 +74,9 @@ watch(
       activeIdx.value = 0;
       void fetchSnapshot();
       nextTick(() => inputEl.value?.focus());
+    } else {
+      procs.value = [];
+      conns.value = [];
     }
   }
 );
@@ -182,6 +200,7 @@ const items = computed<CmdItem[]>(() => {
         ["card", "cmd.widgetCard"],
         ["pill", "cmd.widgetPill"],
         ["bar", "cmd.widgetBar"],
+        ["ring", "cmd.widgetRing"],
       ] as [WidgetMode, string][]
     ).map(([mode, key]) => ({
       id: `act-wmode-${mode}`,
@@ -311,12 +330,26 @@ const items = computed<CmdItem[]>(() => {
   return out;
 });
 
-watch(items, () => {
+watch(query, () => {
   activeIdx.value = 0;
+  listEl.value?.scrollTo(0, 0);
+}, { flush: "post" });
+// 快照刷新不应打断键盘导航，保持仍然存在的选项。
+watch(items, (next, prev) => {
+  const id = prev[activeIdx.value]?.id;
+  activeIdx.value = Math.max(0, next.findIndex(item => item.id === id));
 });
 
 function runItem(item: CmdItem): void {
-  void item.action();
+  if (item.danger) pending.value = item;
+  else void item.action();
+}
+
+function moveSelection(step: number) {
+  const count = items.value.length;
+  if (!count) return;
+  activeIdx.value = (activeIdx.value + step + count) % count;
+  nextTick(() => listEl.value?.querySelector(".active")?.scrollIntoView({ block: "nearest" }));
 }
 
 function onKeydown(e: KeyboardEvent): void {
@@ -331,14 +364,10 @@ function onKeydown(e: KeyboardEvent): void {
     closeCommandPalette();
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
-    if (items.value.length > 0) {
-      activeIdx.value = (activeIdx.value + 1) % items.value.length;
-    }
+    moveSelection(1);
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
-    if (items.value.length > 0) {
-      activeIdx.value = (activeIdx.value - 1 + items.value.length) % items.value.length;
-    }
+    moveSelection(-1);
   } else if (e.key === "Enter") {
     e.preventDefault();
     const hit = items.value[activeIdx.value];
@@ -375,7 +404,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
             <kbd class="kbd">ESC</kbd>
           </div>
 
-          <div class="cmd-list">
+          <div ref="listEl" class="cmd-list">
             <div v-if="items.length === 0" class="cmd-empty">
               {{ t("cmd.empty") }}
             </div>
@@ -390,7 +419,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
                 type="button"
                 class="cmd-row"
                 :class="{ active: idx === activeIdx, danger: it.danger }"
-                @mouseenter="activeIdx = idx"
+                @pointermove="activeIdx = idx"
                 @click="runItem(it)"
               >
                 <div class="cmd-row-main">
@@ -400,6 +429,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
                 <span v-if="it.badge" class="cmd-badge mono" :class="{ danger: it.danger }">
                   {{ it.badge }}
                 </span>
+                <kbd class="kbd enter" aria-hidden="true">↵</kbd>
               </button>
             </template>
           </div>
@@ -407,6 +437,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
       </div>
     </Transition>
   </Teleport>
+  <DangerDialog v-if="pending" :title="pending.title" :confirm-label="t('common.killConfirm')" :busy="executing"
+    @cancel="pending = undefined" @confirm="confirmAction">{{ pending.sub }}</DangerDialog>
 </template>
 
 <style scoped>
@@ -414,7 +446,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(0, 0, 0, 0.45);
+  background: color-mix(in srgb, var(--bg) 68%, transparent);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -429,7 +461,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 14px 38px color-mix(in srgb, var(--text-1) 12%, transparent);
 }
 .cmd-head {
   display: flex;
@@ -451,7 +483,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   color: var(--text-1);
   font-size: 13.5px;
   font-family: inherit;
-  outline: none;
+  min-width: 0;
 }
 .cmd-input::placeholder {
   color: var(--text-3);
@@ -470,7 +502,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   font-size: 10.5px;
   font-weight: 600;
   color: var(--text-3);
-  padding: 8px 10px 4px;
+  padding: 12px 10px 6px;
   letter-spacing: 0.4px;
 }
 .cmd-row {
@@ -486,12 +518,28 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
   border-radius: 6px;
   text-align: left;
   font-family: inherit;
-  cursor: default;
-  transition: background var(--t-fast);
+  position: relative;
+  isolation: isolate;
 }
-.cmd-row.active {
-  background: var(--bg-active);
+.cmd-row::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: var(--radius-ctrl);
+  background: var(--accent-soft);
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
 }
+.cmd-row.active::before { opacity: 1; }
+.cmd-row-main { transition: transform var(--t-fast) var(--ease); }
+.cmd-row.active .cmd-row-main { transform: translateX(3px); }
+.kbd { display: inline-grid; place-items: center; width: 32px; height: 20px; }
+.enter { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+.active .enter { opacity: 1; }
+.cmd-group:first-child { padding-top: 5px; }
+.cmd-list { scroll-padding-block: 6px; }
+
 .cmd-row.danger .cmd-row-title {
   color: var(--red);
 }
@@ -534,10 +582,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
 }
 .cmd-fade-enter-active,
 .cmd-fade-leave-active {
-  transition: opacity 0.14s ease;
+  transition: opacity var(--t-fast) var(--ease);
 }
 .cmd-fade-enter-from,
 .cmd-fade-leave-to {
   opacity: 0;
 }
+.cmd-modal { transition: transform var(--t-page) var(--ease); }
+.cmd-fade-enter-from .cmd-modal, .cmd-fade-leave-to .cmd-modal { transform: translateY(-6px) scale(.985); }
 </style>

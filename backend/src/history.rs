@@ -105,6 +105,8 @@ impl HistoryDb {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
+            PRAGMA cache_size=-1024;
+            PRAGMA temp_store=FILE;
             CREATE TABLE IF NOT EXISTS spike_snapshots (
                 ts INTEGER PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -422,6 +424,16 @@ fn wal_and_persisted_spike() {
                 conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
                     .unwrap(),
                 "wal"
+            );
+            assert_eq!(
+                conn.query_row("PRAGMA cache_size", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                -1024
+            );
+            assert_eq!(
+                conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                1
             );
             assert_eq!(
                 conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))

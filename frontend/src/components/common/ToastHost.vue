@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { AnimatePresence, motion } from "motion-v";
+import { AnimatePresence, motion, useReducedMotion } from "motion-v";
 import { dismissToast, toastState } from "../../store/toast";
+const reduced = useReducedMotion();
 </script>
 
 <template>
@@ -15,7 +16,7 @@ import { dismissToast, toastState } from "../../store/toast";
           :initial="{ opacity: 0, y: 16, scale: 0.96 }"
           :animate="{ opacity: 1, y: 0, scale: 1 }"
           :exit="{ opacity: 0, x: 24, scale: 0.96 }"
-          :transition="{ type: 'spring', stiffness: 460, damping: 34 }"
+          :transition="reduced ? { duration: 0 } : { type: 'spring', stiffness: 460, damping: 34 }"
           @click="dismissToast(item.id)"
         >
           <span class="toast-dot"></span>
@@ -57,7 +58,7 @@ import { dismissToast, toastState } from "../../store/toast";
   border: 1px solid var(--line-strong);
   background: var(--bg-elevated);
   color: var(--text-1);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.24);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--text-1) 10%, transparent);
   cursor: pointer;
 }
 .toast-dot {

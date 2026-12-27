@@ -22,6 +22,7 @@ mod tcpspeed {
 }
 mod updater;
 mod verinfo;
+mod widget_fx;
 mod winlist;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,10 +59,11 @@ pub struct AppState {
     pub proc_mem_history: Mutex<HashMap<u32, sampler::MemoryPoints>>,
     pub sampler_thread: OnceLock<std::thread::Thread>,
     pub suspended_pids: Mutex<HashSet<u32>>,
-    pub process_elapsed_us: AtomicU32,
+    pub process_cache: Mutex<commands::ProcessCache>,
+    pub process_stats: Mutex<HashMap<u32, sampler::ProcessStats>>,
     pub sys: Mutex<System>,
     pub latest: Mutex<Option<sampler::Sample>>,
-    pub history: Mutex<VecDeque<sampler::Sample>>,
+    pub history: Mutex<VecDeque<sampler::HistoryPoint>>,
     pub alert_config: Mutex<AlertConfig>,
     /// CPU 持续超阈的起始时刻（告警用）
     pub cpu_high_since: Mutex<Option<Instant>>,
@@ -98,10 +100,11 @@ impl AppState {
             },
             suspended_pids: Mutex::new(HashSet::new()),
             sampler_thread: OnceLock::new(),
-            process_elapsed_us: AtomicU32::new(1_000_000),
+            process_cache: Mutex::default(),
+            process_stats: Mutex::new(HashMap::new()),
             sys: Mutex::new(System::new()),
             latest: Mutex::new(None),
-            history: Mutex::new(VecDeque::with_capacity(sampler::HISTORY_CAP + 1)),
+            history: Mutex::new(VecDeque::new()),
             alert_config: Mutex::new(AlertConfig::default()),
             cpu_high_since: Mutex::new(None),
             alert_cooldowns: Mutex::new(HashMap::new()),
@@ -115,6 +118,39 @@ impl AppState {
             tcp_prev: Mutex::new(HashMap::new()),
             tcp_bps: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+fn low_memory_target(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_19,
+        };
+        use windows_core::Interface;
+        // 在 WebView 所属 STA 调用，旧运行时缺少 _19 时保持默认行为。
+        let _ = window.with_webview(|webview| unsafe {
+            if let Ok(core) = webview.controller().CoreWebView2()
+                && let Ok(v19) = core.cast::<ICoreWebView2_19>()
+            {
+                let _ = v19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+// WebviewWindow::hide 只隐藏宿主窗口，WebView2 仍会合成不可见的动画帧。
+// 同步控制器可见性，让页面收到 visibilitychange 并暂停轮询。保留热唤醒。
+fn set_window_visible(win: &tauri::WebviewWindow, visible: bool) -> tauri::Result<()> {
+    if visible {
+        win.as_ref().show()?;
+        win.show()
+    } else {
+        win.hide()?;
+        let _ = win.as_ref().hide();
+        Ok(())
     }
 }
 
@@ -135,11 +171,13 @@ fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
             .iter()
             .find(|w| w.label == "main")
             .ok_or("缺少主窗口配置")?;
-        WebviewWindowBuilder::from_config(app, cfg)
+        let window = WebviewWindowBuilder::from_config(app, cfg)
             .and_then(|b| b.build())
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        low_memory_target(&window);
+        window
     };
-    win.show()
+    set_window_visible(&win, true)
         .and_then(|_| win.unminimize())
         .and_then(|_| win.set_focus())
         .map_err(|e| e.to_string())?;
@@ -154,11 +192,16 @@ fn hide_main(app: &tauri::AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    if win.hide().is_err() {
+    if set_window_visible(&win, false).is_err() {
         return;
     }
     let state = app.state::<AppState>();
     state.ui_demand.set(false, false);
+    state
+        .process_cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     let generation = state
         .main_hide_gen
         .fetch_add(1, Ordering::SeqCst)
@@ -190,7 +233,7 @@ fn hide_main(app: &tauri::AppHandle) {
                     && matches!(win.is_visible(), Ok(false))
                 {
                     let _ = win.destroy();
-                    let _ = crate::ntutil::trim_process_memory(std::process::id());
+                    ntutil::trim_self();
                 }
             });
         });
@@ -219,10 +262,7 @@ fn toggle_main(app: &tauri::AppHandle) {
 fn toggle_widget(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("widget") {
         let next = !win.is_visible().unwrap_or(false);
-        let ok = if next { win.show() } else { win.hide() }.is_ok();
-        if ok {
-            let _ = tauri::Emitter::emit(app, "widget-visibility", next);
-        }
+        let _ = commands::set_widget_visible(app.clone(), next);
     }
 }
 
@@ -250,11 +290,11 @@ pub fn resolve_data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
 #[cfg(windows)]
 fn configure_webview2_memory() {
     // 必须在任何线程及 WebView2 创建前设置；
-    // 合并单渲染进程 + 禁用独立 GPU 进程（避免加载 NVIDIA/D3D11 驱动常驻 130MB+ 内存且不唤醒独显）
+    // 软件合成，GPU 服务与浏览器共享进程。保留渲染器隔离。
     // + 关闭 Edge 扩展/同步/后台网络，大幅压缩桌面常驻内存。
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         let args = concat!(
-            "--disable-gpu ",
+            "--disable-gpu --in-process-gpu ",
             "--renderer-process-limit=1 ",
             "--disable-extensions ",
             "--disable-sync ",
@@ -312,6 +352,9 @@ pub fn run() {
             commands::get_latest,
             commands::get_history,
             commands::get_processes,
+            commands::get_process_delta,
+            commands::get_process_ports,
+            commands::get_process_owners,
             commands::set_process_priority,
             commands::set_process_affinity,
             commands::trim_process_memory,
@@ -378,32 +421,51 @@ pub fn run() {
             let cfg = &settings.widget;
             // 与 WidgetView.size 一致，避免加载时短暂裁切。
             let (width, height): (f64, f64) = match cfg.mode.as_str() {
-                "pill" => (212., if cfg.show_spark { 80. } else { 56. }),
-                "bar" => (350., 34.),
+                "pill" => (224., if cfg.show_spark { 82. } else { 58. }),
+                "ring" => (216., 104.),
+                "bar" => (
+                    38. + cfg
+                        .bar_items
+                        .iter()
+                        .map(|key| {
+                            14. + match key.as_str() {
+                                "net" => 94.,
+                                "ping" => 76.,
+                                "temp" => 68.,
+                                "disk" => 60.,
+                                _ => 54.,
+                            }
+                        })
+                        .sum::<f64>(),
+                    34.,
+                ),
                 _ => (
                     252.,
-                    40. + if cfg.show_spark { 54. } else { 0. } + cfg.items.len() as f64 * 23.,
+                    44. + if cfg.show_spark { 62. } else { 0. } + cfg.items.len() as f64 * 23.,
                 ),
             };
             // 透明 webview 由 WidgetView 使用 settings.widget.opacity 绘制背景，文字保持清晰。
-            let widget = WebviewWindowBuilder::new(
-                app,
-                "widget",
-                WebviewUrl::App("index.html?view=widget".into()),
-            )
-            .title("Pulse")
-            .inner_size(
-                (width * cfg.font_scale).ceil(),
-                (height * cfg.font_scale).ceil(),
-            )
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .shadow(false)
-            .build()?;
+            let widget =
+                WebviewWindowBuilder::new(app, "widget", WebviewUrl::App("widget.html".into()))
+                    .title("Pulse")
+                    .inner_size(
+                        (width * cfg.font_scale).ceil(),
+                        (height * cfg.font_scale).ceil(),
+                    )
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .shadow(false)
+                    .build()?;
 
+            low_memory_target(&widget);
+            widget_fx::sync(&widget, &settings);
+            widget_fx::watch_window(&widget);
+            if let Some(main) = app.get_webview_window("main") {
+                low_memory_target(&main);
+            }
             widget.set_ignore_cursor_events(cfg.click_through)?;
             if let (Some(x), Some(y)) = (cfg.pos_x, cfg.pos_y) {
                 let _ = widget.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
@@ -472,8 +534,8 @@ pub fn run() {
                 api.prevent_close();
                 if window.label() == "main" {
                     hide_main(window.app_handle());
-                } else if window.hide().is_ok() {
-                    let _ = tauri::Emitter::emit(window.app_handle(), "widget-visibility", false);
+                } else {
+                    let _ = commands::set_widget_visible(window.app_handle().clone(), false);
                 }
             }
         })

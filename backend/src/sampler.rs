@@ -177,6 +177,67 @@ pub struct Sample {
     pub profile: String,
 }
 
+// 只保留概览曲线依赖的字段，连续采样复用设备名称。空 Vec::clear()
+// 会保留上一帧的分配，不能用清空 Sample 的方式保存历史。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPoint {
+    pub ts: u64,
+    cpu_total: f32,
+    disk_read_bps: u64,
+    disk_write_bps: u64,
+    nets: Box<[NetRate]>,
+    gpus: Box<[GpuRate]>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetRate {
+    name: std::sync::Arc<str>,
+    rx_bps: u64,
+    tx_bps: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct GpuRate {
+    name: std::sync::Arc<str>,
+    util: u32,
+}
+
+impl HistoryPoint {
+    fn new(s: &Sample, prev: Option<&Self>) -> Self {
+        Self {
+            ts: s.ts,
+            cpu_total: s.cpu_total,
+            disk_read_bps: s.disk_read_bps,
+            disk_write_bps: s.disk_write_bps,
+            nets: s
+                .nets
+                .iter()
+                .map(|n| NetRate {
+                    name: prev
+                        .and_then(|p| p.nets.iter().find(|a| *a.name == n.name))
+                        .map_or_else(|| n.name.as_str().into(), |a| a.name.clone()),
+                    rx_bps: n.rx_bps,
+                    tx_bps: n.tx_bps,
+                })
+                .collect(),
+            gpus: s
+                .gpus
+                .iter()
+                .enumerate()
+                .map(|(i, g)| GpuRate {
+                    name: prev
+                        .and_then(|p| p.gpus.get(i))
+                        .filter(|a| *a.name == g.name)
+                        .map_or_else(|| g.name.as_str().into(), |a| a.name.clone()),
+                    util: g.util,
+                })
+                .collect(),
+        }
+    }
+}
+
 pub fn start(app: tauri::AppHandle) {
     std::thread::spawn(move || run(app));
 }
@@ -469,6 +530,8 @@ struct Processes {
     count: usize,
     last_memory: Option<Instant>,
     starts: HashMap<u32, u64>,
+    #[cfg(windows)]
+    previous: HashMap<u32, crate::ntutil::ProcessCounters>,
     top: Vec<TopProcBrief>,
     io: (u64, u64),
 }
@@ -502,18 +565,68 @@ pub fn analyze_mem_trend(points: &MemoryPoints) -> (&'static str, i64) {
     (trend, growth)
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProcessStats {
+    pub mem: u64,
+    pub disk: Option<(u64, u64)>,
+}
+
+pub(crate) fn process_refresh() -> sysinfo::ProcessRefreshKind {
+    let kind = sysinfo::ProcessRefreshKind::new()
+        .with_memory()
+        .with_cpu()
+        .with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
+    #[cfg(not(windows))]
+    let kind = kind.with_disk_usage();
+    kind
+}
+
+#[cfg(windows)]
+fn disk_rates(
+    prev: Option<&crate::ntutil::ProcessCounters>,
+    now: &crate::ntutil::ProcessCounters,
+    dt: f64,
+) -> Option<(u64, u64)> {
+    let (r, w) = now.disk?;
+    let (pr, pw) = prev.filter(|p| p.created == now.created)?.disk?;
+    Some((
+        rate(r.saturating_sub(pr), dt),
+        rate(w.saturating_sub(pw), dt),
+    ))
+}
+
 impl Processes {
     fn refresh(&mut self, state: &AppState, dt: f64) {
         let now = Instant::now();
         let record = self
             .last_memory
             .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
-        let pws = record.then(crate::ntutil::private_working_sets);
+        let counters = crate::ntutil::process_counters();
         let mut sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
-        sys.refresh_processes(ProcessesToUpdate::All, true);
-        state
-            .process_elapsed_us
-            .store((dt * 1_000_000.).round() as u32, Ordering::Relaxed);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh());
+        let mut stats = HashMap::with_capacity(sys.processes().len());
+        for p in sys.processes().values() {
+            let pid = p.pid().as_u32();
+            let counter = counters.get(&pid);
+            #[cfg(windows)]
+            let disk = counter.and_then(|c| disk_rates(self.previous.get(&pid), c, dt));
+            #[cfg(not(windows))]
+            let disk = {
+                let io = p.disk_usage();
+                Some((rate(io.read_bytes, dt), rate(io.written_bytes, dt)))
+            };
+            stats.insert(
+                pid,
+                ProcessStats {
+                    mem: counter.map_or_else(|| p.memory(), |c| c.private_bytes),
+                    disk,
+                },
+            );
+        }
+        #[cfg(windows)]
+        {
+            self.previous = counters;
+        }
         state
             .suspended_pids
             .lock()
@@ -529,7 +642,7 @@ impl Processes {
                 sys.process(sysinfo::Pid::from_u32(*pid))
                     .is_some_and(|p| self.starts.get(pid) == Some(&p.start_time()))
             });
-            if let Some(pws) = &pws {
+            if record {
                 let ts = history::now_ms();
                 self.starts.clear();
                 for p in sys.processes().values() {
@@ -542,7 +655,7 @@ impl Processes {
                     if points.len() >= 20 {
                         points.pop_front();
                     }
-                    points.push_back((ts, pws.get(&pid).copied().unwrap_or_else(|| p.memory())));
+                    points.push_back((ts, stats[&pid].mem));
                 }
                 self.last_memory = Some(now);
             }
@@ -551,9 +664,10 @@ impl Processes {
         let (mut read, mut written) = (0u64, 0u64);
         let mut top = Vec::<&sysinfo::Process>::with_capacity(6);
         for p in sys.processes().values() {
-            let io = p.disk_usage();
-            read = read.saturating_add(io.read_bytes);
-            written = written.saturating_add(io.written_bytes);
+            if let Some((r, w)) = stats[&p.pid().as_u32()].disk {
+                read = read.saturating_add(r);
+                written = written.saturating_add(w);
+            }
             if p.pid().as_u32() == 0 {
                 continue;
             }
@@ -566,24 +680,28 @@ impl Processes {
                 top.truncate(5);
             }
         }
-        self.io = (rate(read, dt), rate(written, dt));
+        self.io = (read, written);
         let mut paths = Vec::with_capacity(5);
         self.top = top
             .into_iter()
             .map(|p| {
-                let io = p.disk_usage();
+                let stat = stats[&p.pid().as_u32()];
                 paths.push(p.exe().map(|e| e.to_string_lossy().into_owned()));
                 TopProcBrief {
                     pid: p.pid().as_u32(),
                     name: p.name().to_string_lossy().into_owned(),
                     display: None,
                     cpu: (p.cpu_usage() / ncpu).clamp(0., 100.),
-                    mem: p.memory(),
-                    disk_bps: rate(io.read_bytes.saturating_add(io.written_bytes), dt),
+                    mem: stat.mem,
+                    disk_bps: stat.disk.map_or(0, |(r, w)| r.saturating_add(w)),
                     net_bps: 0,
                 }
             })
             .collect();
+        *state
+            .process_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = stats;
         drop(sys);
         for (p, path) in self.top.iter_mut().zip(paths) {
             p.display = path.as_deref().and_then(crate::verinfo::file_description);
@@ -648,12 +766,17 @@ fn run(app: tauri::AppHandle) {
         .sys
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .refresh_processes(ProcessesToUpdate::All, true);
+        .refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh());
     let mut previous = Instant::now();
     let mut last_process = previous;
     let mut last_slow = previous;
     let mut last_prune = previous;
     let mut processes = Processes::default();
+    #[cfg(windows)]
+    {
+        processes.previous = crate::ntutil::process_counters();
+    }
+    let mut cold_start = Some(previous);
     let mut acc = MinuteAcc::default();
     let mut spikes = HashMap::new();
     let mut tcp_running = false;
@@ -805,23 +928,17 @@ fn run(app: tauri::AppHandle) {
             top_procs: processes.snapshot(&state),
             profile,
         };
-        *state.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(sample.clone());
         {
-            // 历史曲线仅需标量、主 GPU 和网卡速率，剥离大数组避免 3600 点占用过多内存
-            let mut compact = sample.clone();
-            compact.cpu_cores.clear();
-            compact.disks.clear();
-            compact.gpus.clear();
-            compact.fans.clear();
-            compact.temps.clear();
-            compact.top_procs.clear();
             let mut hist = state.history.lock().unwrap_or_else(|p| p.into_inner());
-            hist.push_back(compact);
-            if hist.len() > HISTORY_CAP {
+            let point = HistoryPoint::new(&sample, hist.back());
+            if hist.len() == HISTORY_CAP {
                 hist.pop_front();
             }
+            hist.push_back(point);
         }
-        let _ = app.emit("metrics", &sample);
+        if visible {
+            let _ = app.emit_to("main", "metrics", &sample);
+        }
         let _ = app.emit_to("widget", "widget-tick", sample.widget_tick());
         tray.update(&app, &sample, dynamic);
         let stat = acc.push(&sample, dt_secs);
@@ -842,6 +959,11 @@ fn run(app: tauri::AppHandle) {
             }
         }
         crate::alerts::evaluate(&app, &sample);
+        *state.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(sample);
+        if cold_start.is_some_and(|t| t.elapsed() >= Duration::from_secs(8)) {
+            cold_start = None;
+            crate::ntutil::trim_self();
+        }
     }
 }
 
@@ -866,6 +988,51 @@ mod tests {
         }
     }
     #[test]
+    fn compact_history_keeps_only_chart_fields() {
+        assert_eq!(AppState::new().history.lock().unwrap().capacity(), 0);
+        let sample = sample(100);
+        let first = HistoryPoint::new(&sample, None);
+        let second = HistoryPoint::new(&sample, Some(&first));
+        assert!(std::sync::Arc::ptr_eq(
+            &first.nets[0].name,
+            &second.nets[0].name
+        ));
+        assert!(size_of::<HistoryPoint>() < size_of::<Sample>() / 3);
+        println!(
+            "Sample={} HistoryPoint={}",
+            size_of::<Sample>(),
+            size_of::<HistoryPoint>()
+        );
+        let data = serde_json::to_value(second).unwrap();
+        assert_eq!(data["nets"][0]["rxBps"], 800);
+        assert!(data.get("topProcs").is_none());
+        assert!(data["nets"][0].get("totalRx").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_rate_requires_same_process_and_two_samples() {
+        use crate::ntutil::ProcessCounters;
+        let first = ProcessCounters {
+            private_bytes: 0,
+            created: 10,
+            disk: Some((100, 400)),
+        };
+        let mut next = ProcessCounters {
+            disk: Some((300, 800)),
+            ..first
+        };
+        assert_eq!(disk_rates(None, &next, 2.), None);
+        assert_eq!(disk_rates(Some(&first), &next, 2.), Some((100, 200)));
+        next.created += 1;
+        assert_eq!(disk_rates(Some(&first), &next, 2.), None);
+        assert_eq!(
+            disk_rates(Some(&first), &ProcessCounters::default(), 2.),
+            None
+        );
+    }
+
+    #[test]
     fn widget_gpu_selection_and_fallback() {
         let mut s = sample(0);
         let gpu = |name: &str, util| GpuSample {
@@ -883,6 +1050,9 @@ mod tests {
             &[gpu("GPU A", 20), gpu("gpu a", 20), gpu("GPU B", 30)],
         );
         s.gpu = selected_gpu(&s.gpus, 1);
+        let point = HistoryPoint::new(&s, None);
+        assert_eq!(point.gpus[1].util, 30);
+        assert_eq!(&*point.gpus[0].name, "GPU A");
         let tick = serde_json::to_value(s.widget_tick()).unwrap();
         assert_eq!(tick["gpuName"], "GPU B");
         assert_eq!(tick["gpuCount"], 2);
@@ -991,6 +1161,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(s.spikes(now + Duration::from_secs(60), &mut last).len(), 4);
+        assert!(HistoryPoint::new(&s, None).gpus.is_empty());
         let tick = serde_json::to_value(s.widget_tick()).unwrap();
         assert_eq!(tick["profile"], "gaming");
         assert_eq!(tick["memPct"], 85.);

@@ -4,9 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import { t } from "../i18n";
 import { clearProcessDrill, etwAvailable, navState } from "../store";
-import type { ConnInfo, ProcInfo } from "../types";
-import { fmtBytes, fmtSpeed, fmtSpeedCompact, parsePort, pctColor } from "../utils";
+import type { ProcInfo } from "../types";
+import { fmtBytes, fmtSpeed, fmtSpeedCompact, pctColor } from "../utils";
 import ProcessInspector from "./process/ProcessInspector.vue";
+import SearchField from "./common/SearchField.vue";
+import DangerDialog from "./common/DangerDialog.vue";
 import Seg from "./Seg.vue";
 
 const metrics = ["cpu", "mem", "disk", "net"] as const;
@@ -58,10 +60,10 @@ function sameProcess(a: ProcInfo, b?: ProcInfo) {
 }
 
 // 每次快照只建立一次森林。父 PID 可能已被重用，先切断回边，再从根向下确定应用归属。
-function snapshot(list: ProcInfo[]) {
+function snapshot(list: Iterable<ProcInfo>) {
   const map = new Map<number, Entry>();
   for (const p of list) {
-    const own = { cpu: p.cpu, mem: p.mem, disk: p.diskRead + p.diskWrite, net: p.netRx + p.netTx };
+    const own = { cpu: p.cpu, mem: p.mem, disk: (p.diskRead ?? 0) + (p.diskWrite ?? 0), net: p.netRx + p.netTx };
     const sum = { ...own };
     map.set(p.pid, { p, children: [], app: false, count: 1, own, sum, ownEma: own, sumEma: sum });
   }
@@ -109,6 +111,11 @@ function snapshot(list: ProcInfo[]) {
   }
   const pending = confirm.value?.p;
   if (pending && !sameProcess(pending, map.get(pending.pid)?.p)) confirm.value = null;
+  // 清除已退出应用的图标，避免长时间切换进程后积攒 data URL。
+  if (icons.size > 128) {
+    const active = new Set(Array.from(map.values(), e => e.p.path));
+    for (const path of icons.keys()) if (!active.has(path)) icons.delete(path);
+  }
   entries.value = map;
 }
 
@@ -163,7 +170,12 @@ const groups = computed(() => {
 });
 
 // 分组标题与进程行等高，offset 是每组首个进程相对于表体起点的行号。
-const rowHeight = 34;
+const rowHeight = 36;
+// 分组行和虚拟占位行必须只跨可见列，否则固定布局会为隐藏列保留空白。
+const listWidth = ref(0);
+const showPorts = computed(() => listWidth.value > 690);
+const showPid = computed(() => listWidth.value > 585);
+const columnCount = computed(() => 6 + Number(showPorts.value) + Number(showPid.value));
 const buffer = 15;
 const firstRow = ref(0);
 const viewport = ref(0);
@@ -253,14 +265,42 @@ function shortcut(event: KeyboardEvent) {
   event.preventDefault();
   if (!event.repeat) toggleFreeze();
 }
+// 与后端 ProcessMetrics 一致。版本不连续时由后端返回完整快照。
+type ProcessMetrics = [
+  pid: number, cpu: number, mem: number, diskRead: number | null, diskWrite: number | null,
+  netRx: number, netTx: number, memTrend: ProcInfo["memTrend"], memGrowthBytes: number,
+];
+interface ProcessDelta {
+  revision: number;
+  reset: boolean;
+  removed: number[];
+  rows: ProcInfo[];
+  metrics: ProcessMetrics[];
+}
+let revision: number | null = null;
+const processes = new Map<number, ProcInfo>();
+function applyDelta(delta: ProcessDelta) {
+  if (delta.reset) processes.clear();
+  for (const pid of delta.removed) processes.delete(pid);
+  for (const p of delta.rows) processes.set(p.pid, p);
+  for (const [pid, cpu, mem, diskRead, diskWrite, netRx, netTx, memTrend, memGrowthBytes] of delta.metrics) {
+    const p = processes.get(pid);
+    if (!p) { revision = null; return; }
+    processes.set(pid, { ...p, cpu, mem, diskRead, diskWrite, netRx, netTx, memTrend, memGrowthBytes });
+  }
+  revision = delta.revision;
+  if (delta.reset || delta.removed.length || delta.rows.length || delta.metrics.length || overrides.size) {
+    snapshot(processes.values());
+  }
+}
 async function refresh() {
   if (disposed || document.hidden || frozen.value || listing) return;
   const request = generation;
   listing = true;
   try {
-    const data = await invoke<ProcInfo[]>("get_processes", { sortBy: sortBy.value, desc: true });
+    const data = await invoke<ProcessDelta>("get_process_delta", { since: revision });
     if (disposed || document.hidden || request !== generation) return;
-    snapshot(data);
+    applyDelta(data);
     listError.value = "";
     loaded.value = true;
     void reveal();
@@ -276,18 +316,9 @@ async function loadPorts() {
   const request = generation;
   connecting = true;
   try {
-    const data = await invoke<ConnInfo[]>("get_netstat_connections");
+    const data = await invoke<[number, number[]][]>("get_process_ports");
     if (disposed || document.hidden || request !== generation) return;
-    const byPid = new Map<number, Set<number>>();
-    for (const c of data) {
-      const set = byPid.get(c.pid) ?? new Set<number>();
-      for (const addr of [c.local, c.remote]) {
-        const n = parsePort(addr);
-        if (n) set.add(n);
-      }
-      byPid.set(c.pid, set);
-    }
-    ports.value = new Map([...byPid].map(([pid, set]) => [pid, [...set].sort((a, b) => a - b)]));
+    ports.value = new Map(data);
     portError.value = "";
     void reveal();
   } catch (e) {
@@ -322,7 +353,16 @@ function loadIcon(path?: string | null) {
   });
 }
 const current = computed(() => selected.value == null ? undefined : entries.value.get(selected.value)?.p);
-watch(() => current.value?.path, path => loadIcon(path));
+const inspectorIcon = ref<string | null>(null);
+watch(() => current.value?.path, async path => {
+  inspectorIcon.value = null;
+  if (!path) return;
+  // 34px 检查器单独取大图，列表只取小图。
+  try {
+    const result = await invoke<Record<string, string | null>>("get_icons", { paths: [path], large: true });
+    if (!disposed && current.value?.path === path) inspectorIcon.value = result[path];
+  } catch { loadIcon(path); }
+});
 const vIcon = {
   mounted(el: HTMLElement) { observer?.observe(el); },
   unmounted(el: HTMLElement) { observer?.unobserve(el); },
@@ -344,6 +384,7 @@ onMounted(() => {
   document.addEventListener("keydown", shortcut);
   sizeObserver = new ResizeObserver(([entry]) => {
     // 表头占一行，向上取整后再覆盖底部不完整的行。
+    listWidth.value = entry.contentRect.width;
     viewport.value = Math.ceil(entry.contentRect.height / rowHeight);
     syncScroll();
   });
@@ -442,103 +483,102 @@ async function showMenu(p: ProcInfo) {
 </script>
 
 <template>
-  <div class="page rise processes" @keydown.esc="confirm ? confirm = null : select(null)">
+  <div class="page workbench processes" @keydown.esc="confirm ? confirm = null : select(null)">
     <header class="toolbar">
       <h1>{{ t('proc.title') }}</h1>
       <span class="t-sub mono">{{ t("proc.summary", { apps: apps.length, bg: background.length, total: all.length }) }}</span>
       <span class="badge source" :class="{ green: etwAvailable }" :title="t(etwAvailable ? 'proc.netEtw' : 'proc.netTcp')">{{ t(etwAvailable ? "proc.netEtw" : "proc.netTcp") }}</span>
-      <input v-model="search" class="search" type="search" :placeholder="t('proc.searchPlaceholder')" :aria-label="t('proc.searchPlaceholder')" />
-    </header>
-    <div class="page-body">
-      <div class="filters">
-        <Seg v-model="view" :options="viewOptions" />
-        <div class="growth-filter" :class="{ counted: growth.count }">
-          <Seg v-model="filter" :options="filterOptions" />
-          <span v-if="growth.count" :key="growth.count" class="growth-count mono" :class="{ alert: growth.alert }">{{ growth.count }}</span>
-        </div>
-        <span v-if="query" class="badge mono">{{ rowCount }}</span>
-        <button class="btn freeze" :class="{ 'freeze-pill': frozen }" :disabled="!loaded"
+      <span v-if="query" class="badge mono">{{ rowCount }}</span>
+      <div class="t-right">
+        <button class="btn freeze" :class="{ 'is-active': frozen }" :disabled="!loaded"
           :aria-pressed="frozen" aria-keyshortcuts="Space" :title="t(frozen ? 'proc.resumeLive' : 'proc.freeze') + ' · Space'"
           @click="toggleFreeze">
           <i v-if="frozen" class="pulse-dot" />
           <svg v-else width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="2"><path d="M4 2v8M8 2v8"/></svg>
           <span v-if="frozen">{{ t('proc.frozen') }} ·</span>
-          {{ t(frozen ? "proc.resumeLive" : "proc.freeze") }}
+          {{ t(frozen ? "proc.resumeLive" : "proc.freeze") }} <kbd class="kbd">Space</kbd>
         </button>
-        <Seg v-model="sortBy" class="sort" :options="sortOptions" />
       </div>
+    </header>
+    <div class="subbar filters">
+      <div class="views">
+        <Seg v-model="view" :options="viewOptions" />
+        <div class="growth-filter" :class="{ counted: growth.count }">
+          <Seg v-model="filter" :options="filterOptions" />
+          <span v-if="growth.count" :key="growth.count" class="growth-count mono" :class="{ alert: growth.alert }">{{ growth.count }}</span>
+        </div>
+      </div>
+      <Seg v-model="sortBy" class="sort" :options="sortOptions" />
+      <SearchField v-model="search" :placeholder="t('proc.searchPlaceholder')" />
+    </div>
+    <div class="page-body rise">
       <div v-if="error || listError || portError" role="alert" class="err-banner">
         {{ error || listError || portError }}
         <button v-if="error" class="btn" @click="error = ''">{{ t("common.close") }}</button>
       </div>
+      <DangerDialog v-if="confirm" :title="t(confirm.tree ? 'common.killTree' : 'common.kill')"
+        :confirm-label="t('common.killConfirm')" :busy="busy.has(confirm.p.pid)"
+        @cancel="confirm = null" @confirm="end(confirm.p.pid, confirm.tree)">
+        {{ confirm.p.name }} · <span class="mono">PID {{ confirm.p.pid }}</span>
+      </DangerDialog>
       <div class="workspace">
         <section ref="listEl" class="card flat table-card" :style="{ '--row-height': rowHeight + 'px' }" @scroll.passive="syncScroll">
           <table>
             <thead>
               <tr>
                 <th class="name">{{ t("proc.col.name") }}</th>
-                <th class="pid">PID</th>
+                <th v-if="showPid" class="pid">PID</th>
                 <th v-for="m in metrics" :key="m" :class="[m, { active: sortBy === m }]" :aria-sort="sortBy === m ? 'descending' : undefined">
-                  <button @click="sortBy = m">{{ t('proc.col.' + m) }}{{ sortBy === m ? ' ↓' : '' }}</button>
+                  <button :title="m === 'disk' ? t('proc.diskHint') : undefined" @click="sortBy = m">{{ t('proc.col.' + m) }}{{ sortBy === m ? ' ↓' : '' }}</button>
                 </th>
-                <th class="ports">{{ t("proc.col.ports") }}</th>
+                <th v-if="showPorts" class="ports">{{ t("proc.col.ports") }}</th>
                 <th class="actions" :aria-label="t('common.kill')"></th>
               </tr>
             </thead>
             <template v-for="group in visibleGroups" :key="group.key">
               <tbody v-if="group.key">
-                <tr><td colspan="8" class="group">{{ t(group.key) }} <span class="mono">{{ group.count }}</span></td></tr>
+                <tr><td :colspan="columnCount" class="group">{{ t(group.key) }} <span class="mono">{{ group.count }}</span></td></tr>
               </tbody>
               <component :is="virtual ? 'tbody' : TransitionGroup" v-bind="virtual ? {} : { tag: 'tbody', name: 'row' }">
-                <tr v-if="group.before" key="before" aria-hidden="true"><td colspan="8" class="spacer" :style="{ height: group.before + 'px' }" /></tr>
+                <tr v-if="group.before" key="before" aria-hidden="true"><td :colspan="columnCount" class="spacer" :style="{ height: group.before + 'px' }" /></tr>
                 <tr v-for="{ p, depth, values, count } in group.rows" :key="p.pid"
                   :data-pid="p.pid" class="item" :class="{ selected: selected === p.pid }"
                   @click="select(p.pid)" @contextmenu.prevent="showMenu(p)">
-                  <td v-if="confirm?.p.pid === p.pid" colspan="8" @click.stop>
-                    <div class="confirm">
-                      <span class="clip">{{ t(confirm.tree ? 'common.killTree' : 'common.kill') }} · {{ p.name }}</span>
-                      <span class="mono">PID {{ p.pid }}</span>
-                      <button class="btn danger" :disabled="busy.has(p.pid)" @click="end(p.pid, confirm.tree)">{{ t('common.killConfirm') }}</button>
-                      <button class="btn" @click="confirm = null">{{ t("common.cancel") }}</button>
+                  <td class="name">
+                    <div class="identity" :style="{ paddingInlineStart: Math.min(4, depth) * 12 + 'px' }">
+                      <button v-if="count > 1" class="caret" :aria-expanded="expanded.has(p.pid)" :aria-label="p.name" @click.stop="toggle(p.pid)">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 3 5 5-5 5" /></svg>
+                      </button>
+                      <span v-else-if="grouped" class="caret"></span>
+                      <span :key="p.path || p.name" v-icon class="icon" :data-path="p.path">
+                        <img v-if="p.path && icons.get(p.path)" :src="icons.get(p.path) ?? ''" alt="" draggable="false" />
+                        <template v-else>{{ p.name[0]?.toUpperCase() }}</template>
+                      </span>
+                      <button class="clip proc" :title="[p.name, 'PID ' + p.pid, p.company, p.path].filter(Boolean).join(' · ')" :class="{ parent: count > 1 }">
+                        {{ p.display || p.name }}
+                      </button>
+                      <span v-if="count > 1" class="mono size">{{ count }}</span>
+                      <span v-if="suspended(p)" class="badge orange">{{ t("common.paused") }}</span>
                     </div>
                   </td>
-                  <template v-else>
-                    <td class="name">
-                      <div class="identity" :style="{ paddingInlineStart: Math.min(4, depth) * 12 + 'px' }">
-                        <button v-if="count > 1" class="caret" :aria-expanded="expanded.has(p.pid)" :aria-label="p.name" @click.stop="toggle(p.pid)">
-                          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 3 5 5-5 5" /></svg>
-                        </button>
-                        <span v-else-if="grouped" class="caret"></span>
-                        <span :key="p.path || p.name" v-icon class="icon" :data-path="p.path">
-                          <img v-if="p.path && icons.get(p.path)" :src="icons.get(p.path) ?? ''" alt="" draggable="false" />
-                          <template v-else>{{ p.name[0]?.toUpperCase() }}</template>
-                        </span>
-                        <button class="clip proc" :title="[p.name, 'PID ' + p.pid, p.company, p.path].filter(Boolean).join(' · ')" :class="{ parent: count > 1 }">
-                          {{ p.display || p.name }}
-                        </button>
-                        <span v-if="count > 1" class="mono size">{{ count }}</span>
-                        <span v-if="suspended(p)" class="badge orange">{{ t("common.paused") }}</span>
-                      </div>
-                    </td>
-                    <td class="mono pid">{{ p.pid }}</td>
-                    <td class="mono cpu" :class="{ sorted: sortBy === 'cpu' }" :style="{ color: pctColor(values.cpu) }">{{ values.cpu.toFixed(1) }}%</td>
-                    <td class="mono mem" :class="{ sorted: sortBy === 'mem' }" :title="growing(p) ? growthLabel(p) : undefined">
-                      <span>{{ fmtBytes(values.mem) }}</span>
-                      <span v-if="growing(p)" class="trend" :class="{ alert: p.memTrend === 'leaking' }">
-                        <i class="pulse-dot" />↗ +{{ fmtBytes(p.memGrowthBytes) }}
-                      </span>
-                    </td>
-                    <td class="mono disk" :class="{ sorted: sortBy === 'disk' }" :title="fmtSpeed(values.disk)">{{ fmtSpeedCompact(values.disk) }}</td>
-                    <td class="mono net" :class="{ sorted: sortBy === 'net' }" :title="fmtSpeed(values.net)">{{ fmtSpeedCompact(values.net) }}</td>
-                    <td class="mono ports" :title="ports.get(p.pid)?.join(', ')">{{ ports.get(p.pid)?.join(', ') || '—' }}</td>
-                    <td class="actions">
-                      <button class="kill" :title="t('common.kill')" :aria-label="t('common.kill')" :disabled="frozen || busy.has(p.pid) || !p.pid" @click.stop="confirm = { p, tree: false }">
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m4 4 8 8M4 12l8-8" /></svg>
-                      </button>
-                    </td>
-                  </template>
+                  <td v-if="showPid" class="mono pid">{{ p.pid }}</td>
+                  <td class="mono cpu" :class="{ sorted: sortBy === 'cpu' }" :style="{ color: pctColor(values.cpu) }">{{ values.cpu.toFixed(1) }}%</td>
+                  <td class="mono mem" :class="{ sorted: sortBy === 'mem' }" :title="growing(p) ? growthLabel(p) : undefined">
+                    <span>{{ fmtBytes(values.mem) }}</span>
+                    <span v-if="growing(p)" class="trend" :class="{ alert: p.memTrend === 'leaking' }">
+                      <i class="pulse-dot" />↗ +{{ fmtBytes(p.memGrowthBytes) }}
+                    </span>
+                  </td>
+                  <td class="mono disk" :class="{ sorted: sortBy === 'disk' }" :title="p.diskRead == null && !values.disk ? undefined : fmtSpeed(values.disk)">{{ p.diskRead == null && !values.disk ? "—" : fmtSpeedCompact(values.disk) }}</td>
+                  <td class="mono net" :class="{ sorted: sortBy === 'net' }" :title="fmtSpeed(values.net)">{{ fmtSpeedCompact(values.net) }}</td>
+                  <td v-if="showPorts" class="mono ports" :title="ports.get(p.pid)?.join(', ')">{{ ports.get(p.pid)?.join(', ') || '—' }}</td>
+                  <td class="actions">
+                    <button class="btn sm icon-only ghost danger kill" :title="t('common.kill')" :aria-label="t('common.kill')" :disabled="frozen || busy.has(p.pid) || !p.pid" @click.stop="confirm = { p, tree: false }">
+                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m4 4 8 8M4 12l8-8" /></svg>
+                    </button>
+                  </td>
                 </tr>
-                <tr v-if="group.after" key="after" aria-hidden="true"><td colspan="8" class="spacer" :style="{ height: group.after + 'px' }" /></tr>
+                <tr v-if="group.after" key="after" aria-hidden="true"><td :colspan="columnCount" class="spacer" :style="{ height: group.after + 'px' }" /></tr>
               </component>
             </template>
           </table>
@@ -546,7 +586,7 @@ async function showMenu(p: ProcInfo) {
         </section>
         <Transition name="drawer">
           <ProcessInspector v-if="selected != null" :pid="selected" :process="current" :busy="busy.has(selected)"
-            :icon="current?.path ? icons.get(current.path) : null" :paused="frozen ? undefined : overrides.get(selected)?.paused"
+            :icon="inspectorIcon ?? (current?.path ? icons.get(current.path) : null)" :paused="frozen ? undefined : overrides.get(selected)?.paused"
             @select="parentJump" @close="select(null)" @open="openLocation" @pause="pause" @end="end" />
         </Transition>
       </div>
@@ -555,11 +595,7 @@ async function showMenu(p: ProcInfo) {
 </template>
 
 <style scoped>
-.processes, .page-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.page-body { flex: 1; padding-top: 11px; padding-bottom: 14px; }
-.search { margin-left: auto; width: clamp(218px, 27vw, 370px); flex-shrink: 0; }
-.filters, .workspace, .identity, .confirm { display: flex; gap: 10px; align-items: center; min-width: 0; }
-.filters { margin-bottom: 11px; }
+.views, .workspace, .identity { display: flex; gap: 10px; align-items: center; min-width: 0; }
 .source { display: block; overflow: hidden; text-overflow: ellipsis; }
 .growth-filter { position: relative; display: flex; }
 .growth-filter.counted :deep(button:last-child) { padding-right: 38px; }
@@ -584,23 +620,11 @@ async function showMenu(p: ProcInfo) {
 .trend { display: block; font-size: 10px; line-height: 13px; }
 .trend i { width: 4px; height: 4px; margin-right: 4px; vertical-align: middle; }
 .mem > span:first-child { line-height: 14px; }
-.freeze { height: 28px; }
-.sort { margin-left: auto; }
-.workspace { flex: 1; align-items: stretch; min-height: 0; position: relative; }
-.table-card { flex: 1; padding: 0; overflow: hidden auto; container-type: inline-size; overflow-anchor: none; }
-table { table-layout: fixed; width: 100%; border-spacing: 0; font-size: 12px; }
-th, td, .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-th, td { text-align: right; padding: 0 9px; height: var(--row-height); border-bottom: 1px solid var(--line); }
+.workspace { gap: var(--gap); flex: 1; align-items: stretch; min-height: 0; position: relative; }
+.table-card { container-type: inline-size; }
+.clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+th, td { text-align: right; padding-inline: 9px; }
 td.spacer { border: 0; padding: 0; line-height: 0; }
-th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  color: var(--text-2);
-  background: var(--bg-panel);
-  font-size: 11.5px;
-  font-weight: 500;
-}
 button:not(.btn) { color: inherit; background: transparent; border: 0; padding: 0; font: inherit; }
 th.active, th button:hover, .proc:hover { color: var(--accent); }
 .name, .group { text-align: left; }
@@ -621,21 +645,14 @@ th.active, th button:hover, .proc:hover { color: var(--accent); }
 .icon img { width: 100%; height: 100%; }
 .proc { min-width: 0; text-align: left; }
 button.proc.parent { font-weight: 600; }
-.item { cursor: default; }
+.item { cursor: pointer; }
 .item:hover { background: var(--bg-hover); }
 .item.selected { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
 .item .sorted { background: color-mix(in srgb, var(--accent) 5%, transparent); }
-button.kill { height: 23px; width: 23px; border-radius: 5px; color: var(--text-3); }
+button.kill { color: var(--text-3); }
 button.kill:hover:not(:disabled) { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
-.confirm { color: var(--red); }
-.confirm .mono { margin-right: auto; }
-.empty { padding: 40px 0; text-align: center; color: var(--text-2); }
-.row-move { transition: transform var(--t-slow) var(--ease); }
-.row-enter-active, .row-leave-active { transition: opacity var(--t-fast); }
-.row-enter-from, .row-leave-to { opacity: 0; }
 .drawer-enter-active, .drawer-leave-active { transition: opacity var(--t-fast), transform var(--t-med) var(--ease); }
-.drawer-enter-active { transition-duration: var(--t-med), var(--t-slow); }
-.drawer-enter-from, .drawer-leave-to { opacity: 0; transform: translateX(34px); }
+.drawer-enter-from, .drawer-leave-to { opacity: 0; transform: translateX(18px); }
 .drawer-leave-active { position: absolute; inset: 0 0 0 auto; }
 @media (prefers-reduced-motion: no-preference) {
   .growth-count { animation: count-in var(--t-med) var(--ease); }
@@ -645,7 +662,7 @@ button.kill:hover:not(:disabled) { color: var(--red); background: color-mix(in s
   .drawer-enter-active, .drawer-leave-active, .row-move { transition: none; }
 }
 @media (max-width: 1120px) {
-  .filters { gap: 6px; }
+  .filters, .views { gap: 6px; }
   .filters :deep(.seg button) { padding-inline: 6px; }
   .freeze { padding-inline: 6px; }
 }
@@ -655,18 +672,16 @@ button.kill:hover:not(:disabled) { color: var(--red); background: color-mix(in s
   .pid { width: 55px; }
   .mem { width: 84px; }
   .disk, .net { width: 75px; }
-  .actions { width: 33px; }
+  .actions { width: 34px; padding-inline: 4px; }
   th { font-size: 10.5px; }
   td { font-size: 11.5px; }
 }
-@container (max-width: 690px) {
-  .ports { display: none; }
-}
 @container (max-width: 585px) {
-  .pid { display: none; }
+  .cpu { width: 48px; }
   .identity { gap: 3px; }
-  .disk, .net { width: 65px; }
-  .mem { width: 80px; }
+  .size { margin-left: 0; }
+  .disk, .net { width: 60px; }
+  .mem { width: 70px; }
   .trend { font-size: 9px; }
   th, td { padding-inline: 3px; }
   .badge { padding-inline: 3px; font-size: 10px; }

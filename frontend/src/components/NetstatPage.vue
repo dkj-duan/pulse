@@ -8,6 +8,8 @@ import { settingsState } from "../store/settings";
 import { i18n, t } from "../i18n";
 import { fmtBytes, fmtSpeed } from "../utils";
 import type { ConnInfo, ProcInfo } from "../types";
+import SearchField from "./common/SearchField.vue";
+import DangerDialog from "./common/DangerDialog.vue";
 import Seg from "./Seg.vue";
 import Sparkline from "./common/Sparkline.vue";
 
@@ -109,7 +111,7 @@ const filtered = computed(() => {
     return desc.value ? -cmp : cmp;
   });
 });
-const rowHeight = 38;
+const rowHeight = 36;
 const buffer = 8;
 const virtual = computed(() => filtered.value.length > 120);
 const tableEl = ref<HTMLElement>();
@@ -146,7 +148,7 @@ function toggleFreeze() {
 }
 function onKeydown(e: KeyboardEvent) {
   if (e.code !== "Space" || e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-  if (dialog.value?.open || navState.cmdOpen || navState.page !== "netstat") return;
+  if (candidate.value || navState.cmdOpen || navState.page !== "netstat") return;
   const el = e.target;
   if (el instanceof HTMLElement && (el.isContentEditable || el.closest("input, textarea, select, [role=textbox]"))) return;
   e.preventDefault();
@@ -162,17 +164,17 @@ async function copyAddress(address: string) {
   }
 }
 
-function getProcesses() {
-  return invoke<ProcInfo[]>("get_processes", { sortBy: "pid", desc: false });
+function getProcesses(pids: number[]) {
+  return invoke<Pick<ProcInfo, "pid" | "name" | "path" | "display">[]>("get_process_owners", { pids });
 }
 async function refresh() {
   if (document.hidden || frozen.value || loading.value) return;
   const id = ++refreshId;
   loading.value = true;
   try {
-    const [list, processes] = await Promise.all([
-      invoke<ConnInfo[]>("get_netstat_connections"), getProcesses(),
-    ]);
+    const list = await invoke<ConnInfo[]>("get_netstat_connections");
+    if (document.hidden || id !== refreshId) return;
+    const processes = await getProcesses([...new Set(list.map(c => c.pid))]);
     if (document.hidden || id !== refreshId) return;
     const owners = new Map(processes.map(p => [p.pid, p]));
     // UDP 可复用同一地址和端口，补充序号以保持行键唯一。
@@ -192,12 +194,10 @@ async function refresh() {
   }
 }
 
-const dialog = ref<HTMLDialogElement>();
 const candidate = shallowRef<Connection>();
 const killing = ref(false);
 function confirmKill(c: Connection) {
   candidate.value = c;
-  dialog.value?.showModal();
 }
 async function kill() {
   const c = candidate.value;
@@ -205,7 +205,7 @@ async function kill() {
   killing.value = true;
   error.value = "";
   try {
-    const owner = (await getProcesses()).find(p => p.pid === c.pid);
+    const owner = (await getProcesses([c.pid])).find(p => p.pid === c.pid);
     if (!owner || owner.name !== c.name || owner.path !== c.path) {
       throw new Error(zh.value ? "进程已退出或发生变化" : "Process exited or changed");
     }
@@ -217,7 +217,7 @@ async function kill() {
     error.value = String(e);
   } finally {
     killing.value = false;
-    dialog.value?.close();
+    candidate.value = undefined;
   }
 }
 
@@ -248,16 +248,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page workbench">
     <header class="toolbar">
-      <div>
-        <h1>{{ t("net.title") }}</h1>
-        <div class="t-sub mono">{{ summary }}</div>
-      </div>
+      <h1>{{ t("net.title") }}</h1>
+      <span class="t-sub mono">{{ summary }}</span>
       <div class="t-right">
-        <Seg v-model="filter" :options="filters" />
-        <input v-model="search" type="search" class="search" :placeholder="t('net.searchPlaceholder')" />
-        <button class="btn" :class="{ 'freeze-pill': frozen }" :aria-pressed="frozen"
+        <button class="btn" :class="{ 'is-active': frozen }" :aria-pressed="frozen"
           aria-keyshortcuts="Space" @click="toggleFreeze">
           <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
             <path :d="frozen ? 'M3 1L11 6 3 11Z' : 'M2 1H5V11H2ZM7 1H10V11H7Z'" />
@@ -267,6 +263,10 @@ onBeforeUnmount(() => {
         <button class="btn" :disabled="loading || frozen" @click="refresh">{{ t("common.refresh") }}</button>
       </div>
     </header>
+    <div class="subbar">
+      <Seg v-model="filter" :options="filters" />
+      <SearchField v-model="search" :placeholder="t('net.searchPlaceholder')" />
+    </div>
     <div class="page-body rise">
       <div v-if="error || readError" class="err-banner" role="alert">
         {{ error || readError }} <button class="btn" @click="error = readError = ''">{{ t("common.close") }}</button>
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
             <button class="btn" :disabled="!draft.trim() || draft.trim() === target">{{ zh ? "切换" : "Apply" }}</button>
           </form>
           <div class="presets">
-            <button v-for="host in presets" :key="host" class="btn ghost mono"
+            <button v-for="host in presets" :key="host" class="btn sm subtle mono" :class="{ 'is-active': host === target }"
               :aria-pressed="host === target" @click="useHost(host)">{{ host }}</button>
           </div>
           <div :key="target" class="probe-result" :style="{ color: probeColor }">
@@ -341,8 +341,8 @@ onBeforeUnmount(() => {
               <td :title="[c.name, c.display].filter(Boolean).join(' · ')">{{ c.name || "—" }}</td>
               <td class="mono">{{ c.pid }}</td>
               <td>
-                <button class="btn ghost" :disabled="!c.pid" @click="drillToProcess({ pid: c.pid })">{{ t("net.jumpProc") }}</button>
-                <button class="btn danger" :disabled="!c.name || c.pid <= 4 || killing" @click="confirmKill(c)">{{ t("common.kill") }}</button>
+                <button class="btn sm ghost" :disabled="!c.pid" @click="drillToProcess({ pid: c.pid })">{{ t("net.jumpProc") }}</button>
+                <button class="btn sm danger" :disabled="!c.name || c.pid <= 4 || killing" @click="confirmKill(c)">{{ t("common.kill") }}</button>
               </td>
             </tr>
             <tr v-if="rowWindow.end < filtered.length" key="after" class="spacer" aria-hidden="true">
@@ -353,41 +353,29 @@ onBeforeUnmount(() => {
         <div v-if="!rows.length" class="empty">{{ loading ? "…" : t("common.none") }}</div>
       </div>
     </div>
-    <dialog ref="dialog" class="card" aria-labelledby="kill-title">
-      <h2 id="kill-title">{{ t("common.kill") }} · {{ candidate?.name }} <span class="mono">PID {{ candidate?.pid }}</span></h2>
-      <p>{{ zh ? "将断开该进程的所有连接，未保存的数据可能丢失。" : "All its connections will close. Unsaved work may be lost." }}</p>
-      <div class="actions">
-        <button class="btn" autofocus :disabled="killing" @click="dialog?.close()">{{ t("common.cancel") }}</button>
-        <button class="btn danger" :disabled="killing" @click="kill">{{ killing ? "…" : t("common.killConfirm") }}</button>
-      </div>
-    </dialog>
+    <DangerDialog v-if="candidate" :title="t('common.kill') + ' · ' + candidate.name + ' · PID ' + candidate.pid"
+      :confirm-label="t('common.killConfirm')" :busy="killing" @cancel="candidate = undefined" @confirm="kill">
+      {{ zh ? "将断开该进程的所有连接，未保存的数据可能丢失。" : "All its connections will close. Unsaved work may be lost." }}
+    </DangerDialog>
   </div>
 </template>
 
 <style scoped>
-.toolbar { flex-wrap: wrap; gap: 8px; }
-.toolbar > div:first-child { min-width: 0; flex: 1; }
-.toolbar .t-right { gap: 7px; }
-.toolbar .search { width: clamp(150px, 18vw, 245px); }
-.table-card { max-height: max(270px, calc(100vh - 385px)); padding: 0; overflow: hidden auto; overflow-anchor: none; }
-table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 11.5px; }
-th, td { padding: 0 8px; height: var(--row-height); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
-th { position: sticky; top: 0; z-index: 1; height: 31px; background: var(--bg-inset); color: var(--text-2); font-weight: 500; }
 .spacer td { padding: 0; border: 0; }
-tbody tr:last-child td { border-bottom: none; }
-tbody tr:not(.spacer):hover { background: var(--bg-hover); }
-.empty { padding: 36px; text-align: center; color: var(--text-3); }
-.address { display: block; width: 100%; text-align: left; padding: 4px 0; border: 0; background: transparent; color: inherit; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: copy; transition: color var(--t-fast) var(--ease); }
+th, td { padding-inline: 7px; }
+td.mono { font-size: 11.5px; }
+.address { display: block; width: 100%; text-align: left; padding: 4px 0; border: 0; background: transparent; color: inherit; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .address:hover, .address:focus-visible { color: var(--accent); }
 th button { background: none; color: inherit; font: inherit; border: 0; padding: 0; }
 th button:hover, th:not([aria-sort="none"])[aria-sort] { color: var(--accent); }
 td .btn { padding: 3px 5px; font-size: 11px; }
 td .danger { margin-left: 4px; }
-.diagnostics { display: grid; grid-template-columns: 1fr minmax(390px, 1fr); gap: 12px; }
+.diagnostics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); flex: none; }
 h2, form, .wave, .list-head, .numbers, .actions { display: flex; align-items: center; gap: 8px; }
-h2 { margin: 0; font-size: 13px; font-weight: 600; }
+h2 { margin: 0; font-size: var(--title-card); font-weight: 600; }
+.diagnostics h2 { min-height: var(--ctrl-h); }
 .list-head { margin: 12px 0 8px; min-height: 24px; }
-.adapters { max-height: 142px; overflow: hidden auto; margin-top: 8px; }
+.adapters { max-height: 130px; overflow: hidden auto; margin-top: 8px; }
 .adapter { display: grid; grid-template-columns: minmax(0, 1fr) 99px 99px; gap: 8px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); font-size: 12px; }
 .name { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .adapter div { text-align: right; white-space: nowrap; }
@@ -400,24 +388,14 @@ form input { margin-left: auto; min-width: 0; width: 42%; }
 .presets, .wave, .numbers { display: flex; justify-content: space-between; }
 .presets .btn { padding: 2px 4px; font-size: 10.5px; }
 .presets [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
-.probe-result { min-width: 0; transition: color var(--t-med) var(--ease); }
+.probe-result { min-width: 0; }
 .wave { min-width: 0; margin-bottom: 8px; }
 .wave i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-left: auto; }
 .numbers > div:not(:first-child) { color: var(--text-1); }
 @media (prefers-reduced-motion: no-preference) {
-  .row-move { transition: transform var(--t-med) var(--ease); }
-  .row-enter-active { transition: opacity var(--t-fast) var(--ease); }
-  .row-enter-from { opacity: 0; }
   .probe-result { animation: probe-in var(--t-med) var(--ease); }
   @keyframes probe-in { from { opacity: 0; transform: translateX(7px); } }
 }
-@media (max-width: 1100px) {
-  .toolbar .search { width: 155px; }
-  .toolbar .btn { padding-inline: 6px; }
-}
 .numbers b { display: block; margin-top: 2px; font-size: 13px; }
 .numbers > div { flex: 1; }
-dialog { color: var(--text-1); padding: 20px; max-width: 80vw; overflow-wrap: anywhere; }
-dialog::backdrop { background: color-mix(in srgb, var(--bg) 68%, transparent); }
-.actions { justify-content: flex-end; }
 </style>

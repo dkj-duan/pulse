@@ -52,6 +52,10 @@ export const DEFAULT_AUTO_PROFILE: AutoProfileConfig = {
 
 export const DEFAULT_WIDGET_CONFIG: WidgetConfig = {
   mode: "card",
+  surface: "glass",
+  themeStyle: "auto",
+  accentColor: "",
+  radius: "normal",
   items: ["cpu", "mem", "gpu", "net"],
   barItems: ["cpu", "mem", "gpu", "net"],
   pingHost: "223.5.5.5",

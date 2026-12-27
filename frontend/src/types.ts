@@ -1,7 +1,10 @@
 export type ThemeMode = "auto" | "light" | "dark";
 export type Locale = "zh" | "en";
 export type ProfileId = "default" | "gaming" | "battery" | "debug";
-export type WidgetMode = "card" | "pill" | "bar";
+export type WidgetMode = "card" | "pill" | "bar" | "ring";
+export type WidgetSurface = "glass" | "frosted" | "solid";
+export type WidgetTheme = "auto" | "obsidian" | "frost" | "midnight" | "emerald";
+export type WidgetRadius = "sharp" | "normal" | "round";
 export type DockSide = "none" | "left" | "right";
 export type MemTrend = "stable" | "rising" | "leaking";
 export type PriorityLevel =
@@ -30,6 +33,10 @@ export interface AutoProfileConfig {
 
 export interface WidgetConfig {
   mode: WidgetMode;
+  surface: WidgetSurface;
+  themeStyle: WidgetTheme;
+  accentColor: string;
+  radius: WidgetRadius;
   items: string[];
   barItems: string[];
   pingHost: string;
@@ -188,6 +195,11 @@ export interface WidgetTick {
   profile: string;
 }
 
+export type HistoryPoint = Pick<Sample, "ts" | "cpuTotal" | "diskReadBps" | "diskWriteBps"> & {
+  nets: Pick<NetSample, "name" | "rxBps" | "txBps">[];
+  gpus: Pick<GpuSample, "name" | "util">[];
+};
+
 export interface ProcInfo {
   pid: number;
   parentPid: number | null;
@@ -195,8 +207,8 @@ export interface ProcInfo {
   cpu: number;
   mem: number;
   path: string | null;
-  diskRead: number;
-  diskWrite: number;
+  diskRead: number | null;
+  diskWrite: number | null;
   hasWindow: boolean;
   display: string | null;
   netRx: number;
@@ -240,8 +252,8 @@ export interface ProcessDetail {
   cpu: number;
   mem: number;
   virtualMem: number;
-  diskRead: number;
-  diskWrite: number;
+  diskRead: number | null;
+  diskWrite: number | null;
   netRx: number;
   netTx: number;
   status: string;

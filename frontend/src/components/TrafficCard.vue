@@ -147,7 +147,7 @@ const peakLabel = computed(() => i18n.locale === "zh" ? "下载峰值速率" : "
       @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)" @keydown.esc="clear" @blur="clear">
       <div class="base" :style="{ top: above + 'px' }"></div>
       <div v-for="(b, index) in layout" :key="b.ts" class="col" :class="{ hot: at === index }"
-        :style="{ width: barWidth + 'px', transform: 'translateX(' + b.x + 'px)', '--delay': index * 10 + 'ms' }">
+        :style="{ width: barWidth + 'px', transform: 'translateX(' + b.x + 'px)', '--delay': index * 4 + 'ms' }">
         <i class="down" :style="{ bottom: below + 2 + 'px', transform: 'scaleY(' + (seen ? b.downH : 0) + ')' }"></i>
         <i class="up" :style="{ bottom: below + 2 + 'px', transform: 'translateY(' + (seen ? -b.offset : 0) + 'px) scaleY(' + (seen ? b.upH : 0) + ')' }"></i>
         <i class="peak" :style="{ top: above + 3 + 'px', transform: 'scaleY(' + (seen ? b.peakH : 0) + ')' }"></i>
@@ -172,19 +172,19 @@ const peakLabel = computed(() => i18n.locale === "zh" ? "下载峰值速率" : "
 
 <style scoped>
 header, .legend, .tip > div, footer { display: flex; align-items: center; gap: 6px; }
-header { gap: 12px; flex-wrap: wrap; color: var(--text-2); font-size: 11px; }
-h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-1); }
+header { min-height: var(--ctrl-h-sm); gap: 8px 12px; flex-wrap: wrap; color: var(--text-2); font-size: 11px; }
+h2 { margin: 0; font-size: var(--title-card); font-weight: 600; color: var(--text-1); }
 strong { margin-right: auto; font-size: 17px; color: var(--text-1); }
 b { margin-left: auto; font-weight: 500; color: var(--text-1); }
 .down { --color: var(--down); }
 .up { --color: var(--up); }
 .peak { --color: var(--peak); }
 .legend::before { content: ""; height: 7px; width: 7px; border-radius: 2px; background: var(--color); }
-.plot { position: relative; margin: 17px 0 4px; touch-action: pan-y; cursor: crosshair; }
+.plot { position: relative; margin: var(--gap) 0 4px; touch-action: pan-y; cursor: crosshair; }
 .base, .col, .col i, .ring, .tip { position: absolute; left: 0; }
 .base { right: 0; height: 1px; background: var(--line-strong); }
 .col { top: 0; bottom: 0; }
-.col i { width: 100%; height: 1px; transform-origin: bottom; background: var(--color); transition: transform var(--t-slow) var(--ease) var(--delay), background var(--t-fast); }
+.col i { width: 100%; height: 1px; transform-origin: bottom; background: var(--color); transition: transform var(--t-slow) var(--ease) var(--delay); }
 .col i.peak { transform-origin: top; }
 .inspecting .col:not(.hot) i { background: color-mix(in srgb, var(--color) 32%, var(--bg-panel)); }
 .ring, .tip { top: 0; border-radius: 5px; pointer-events: none; opacity: 0; transition: opacity var(--t-fast); }

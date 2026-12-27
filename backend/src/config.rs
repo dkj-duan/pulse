@@ -36,6 +36,10 @@ impl Default for AutoProfileConfig {
 pub struct WidgetConfig {
     pub bar_items: Vec<String>,
     pub mode: String,
+    pub surface: String,
+    pub theme_style: String,
+    pub accent_color: String,
+    pub radius: String,
     pub items: Vec<String>,
     pub ping_host: String,
     pub show_spark: bool,
@@ -52,6 +56,10 @@ impl Default for WidgetConfig {
     fn default() -> Self {
         Self {
             mode: "card".into(),
+            surface: "glass".into(),
+            theme_style: "auto".into(),
+            accent_color: String::new(),
+            radius: "normal".into(),
             bar_items: ["cpu", "mem", "gpu", "net"].map(String::from).into(),
             items: ["cpu", "mem", "gpu", "net"].map(String::from).into(),
             ping_host: "223.5.5.5".into(),
@@ -135,10 +143,46 @@ impl AppSettings {
                 self.auto_profile.restore_profile.as_str(),
                 "default" | "gaming" | "battery" | "debug"
             )
-            || !matches!(self.widget.mode.as_str(), "card" | "pill" | "bar")
+            || !matches!(self.widget.mode.as_str(), "card" | "pill" | "bar" | "ring")
+            || !matches!(self.widget.surface.as_str(), "glass" | "frosted" | "solid")
+            || !matches!(
+                self.widget.theme_style.as_str(),
+                "auto" | "obsidian" | "frost" | "midnight" | "emerald"
+            )
+            || !matches!(self.widget.radius.as_str(), "sharp" | "normal" | "round")
             || !matches!(self.widget.dock.as_str(), "none" | "left" | "right")
         {
             return Err("主题、语言、情景模式或悬浮窗配置无效".into());
+        }
+        let color = &self.widget.accent_color;
+        if !color.is_empty()
+            && !color
+                .strip_prefix('#')
+                .is_some_and(|rgb| rgb.len() == 6 && rgb.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("强调色应为 #RRGGBB 或留空".into());
+        }
+        let items = &self.widget.items;
+        if items.is_empty()
+            || items.iter().enumerate().any(|(i, k)| {
+                items[..i].contains(k)
+                    || !matches!(
+                        k.as_str(),
+                        "cpu"
+                            | "mem"
+                            | "gpu"
+                            | "net"
+                            | "temp"
+                            | "disk"
+                            | "ping"
+                            | "battery"
+                            | "hz"
+                            | "uptime"
+                            | "procs"
+                    )
+            })
+        {
+            return Err("卡片需选择不同的有效指标".into());
         }
         let items = &self.widget.bar_items;
         if !(2..=5).contains(&items.len())
@@ -280,9 +324,19 @@ pub fn update(
         guard.save(&dir)?;
         return Err(format!("切换鼠标穿透失败：{e}"));
     }
+    let refresh_surface = guard.theme_mode != next.theme_mode
+        || guard.widget.surface != next.widget.surface
+        || guard.widget.theme_style != next.widget.theme_style
+        || guard.widget.radius != next.widget.radius
+        || guard.widget.mode != next.widget.mode
+        || guard.widget.opacity != next.widget.opacity
+        || guard.widget.font_scale != next.widget.font_scale;
     next.sync_runtime(&state);
     *guard = next.clone();
     drop(guard);
+    if refresh_surface && let Some(win) = app.get_webview_window("widget") {
+        crate::widget_fx::sync(&win, &next);
+    }
     app.emit("settings-changed", &next)
         .map_err(|e| e.to_string())?;
     Ok(next)
@@ -323,6 +377,61 @@ mod tests {
             assert!(s.normalize().is_err());
         }
     }
+    #[test]
+    fn widget_appearance_defaults_and_migration() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"widget":{"mode":"card","opacity":0.77}}),
+        ] {
+            let mut s: AppSettings = serde_json::from_value(value).unwrap();
+            s.normalize().unwrap();
+            assert_eq!(s.widget.mode, "card");
+            assert_eq!(s.widget.surface, "glass");
+            assert_eq!(s.widget.theme_style, "auto");
+            assert_eq!(s.widget.radius, "normal");
+            assert!(s.widget.accent_color.is_empty());
+            s.patch(serde_json::json!({"widget":{
+                "mode":"ring", "themeStyle":"emerald", "surface":"solid",
+                "accentColor":"#A08bcD", "radius":"round", "items":["net","cpu"]
+            }}))
+            .unwrap();
+            s.normalize().unwrap();
+            assert_eq!(s.widget.items, ["net", "cpu"]);
+            assert_eq!(s.widget.accent_color, "#A08bcD");
+            assert_eq!(s.widget.theme_style, "emerald");
+            assert_eq!(s.widget.mode, "ring");
+            assert_eq!(s.widget.surface, "solid");
+            assert_eq!(s.widget.radius, "round");
+        }
+    }
+
+    #[test]
+    fn invalid_widget_appearance() {
+        for (field, value) in [
+            ("mode", "circle"),
+            ("themeStyle", "dark"),
+            ("surface", "acrylic"),
+            ("radius", "0"),
+            ("accentColor", "fff"),
+            ("accentColor", "#abc"),
+            ("accentColor", "112233"),
+            ("accentColor", "#aa44ff00"),
+            ("accentColor", "#00ffxz"),
+            ("accentColor", "#中123"),
+        ] {
+            let mut s = AppSettings::default();
+            s.patch(serde_json::json!({"widget":{(field):value}}))
+                .unwrap();
+            assert!(s.normalize().is_err(), "{field}: {value}");
+        }
+        for items in [vec![], vec!["cpu", "cpu"], vec!["bad"]] {
+            let mut s = AppSettings::default();
+            s.patch(serde_json::json!({"widget":{"items":items}}))
+                .unwrap();
+            assert!(s.normalize().is_err());
+        }
+    }
+
     #[test]
     fn migration_and_profiles() {
         let dir = std::env::current_dir()

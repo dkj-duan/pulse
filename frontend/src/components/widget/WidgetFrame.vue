@@ -196,6 +196,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    class="widget-frame"
     v-widget-drag="cfg.locked"
     :data-edge="hidden ? dock : undefined"
     :style="{ visibility: ready ? 'visible' : 'hidden' }"
@@ -205,3 +206,27 @@ onBeforeUnmount(() => {
     <slot />
   </div>
 </template>
+
+<style scoped>
+.widget-frame { position: fixed; inset: 0; overflow: hidden; }
+.widget-frame[data-edge] :deep(.face) { opacity: 0; pointer-events: none; animation: none; }
+.widget-frame[data-edge] :deep(.widget)::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  height: min(36px, 48%);
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.widget-frame[data-edge="left"] :deep(.widget)::after { right: 3px; }
+.widget-frame[data-edge="right"] :deep(.widget)::after { left: 3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .widget-frame[data-edge] :deep(.widget)::after { animation: edge-glow 2.8s var(--ease) infinite; }
+  @keyframes edge-glow {
+    50% { opacity: 0.6; transform: translateY(-50%) scaleY(0.84); }
+  }
+}
+</style>

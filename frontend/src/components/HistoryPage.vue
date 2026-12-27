@@ -9,6 +9,7 @@ import { pushToast } from "../store/toast";
 import { palette } from "../theme";
 import { fmtBytes, fmtClock, fmtDateTime, fmtSpeed, fmtSpeedCompact, pctColor } from "../utils";
 import TelemetryChart, { type ChartMarker, type ChartSeries } from "./charts/TelemetryChart.vue";
+import DangerDialog from "./common/DangerDialog.vue";
 import Seg from "./Seg.vue";
 import TrafficCard from "./TrafficCard.vue";
 
@@ -34,7 +35,9 @@ const reportFormats = [
 type ExportFormat = "csv" | "html" | "md";
 const exporting = ref<ExportFormat>();
 const clearing = ref(false);
-const clearDialog = ref<HTMLDialogElement>();
+const clearDialog = ref(false);
+const spikesOpen = ref(true);
+const alertsOpen = ref(true);
 const panel = ref<HTMLElement>();
 const limit = 50;
 const spikePage = ref(0);
@@ -130,7 +133,7 @@ async function clearLog() {
     error.value = String(e);
   } finally {
     clearing.value = false;
-    clearDialog.value?.close();
+    clearDialog.value = false;
   }
 }
 
@@ -199,6 +202,7 @@ async function select(ts: number) {
   const index = spikes.value.findIndex(s => s.ts === ts);
   if (index < 0) return;
   const alreadyOpen = !!selected.value;
+  spikesOpen.value = true;
   selectedTs.value = ts;
   spikePage.value = Math.floor(index / limit);
   await nextTick();
@@ -215,17 +219,17 @@ function onMarker(marker: ChartMarker) {
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page">
     <header class="toolbar">
       <h1>{{ t("hist.title") }}</h1>
       <div class="t-right">
         <Seg v-model="range" class="mono" :options="options" />
         <button class="btn" :disabled="loading" @click="refresh">{{ t("common.refresh") }}</button>
-        <button class="btn" :disabled="!!exporting" :aria-busy="exporting === 'csv'" @click="exportFile('csv')">
+        <button class="btn subtle" :disabled="!!exporting" :aria-busy="exporting === 'csv'" @click="exportFile('csv')">
           {{ t("hist.export") }}
         </button>
         <div class="report-actions">
-          <button v-for="item in reportFormats" :key="item.format" class="btn"
+          <button v-for="item in reportFormats" :key="item.format" class="btn subtle"
             :disabled="!!exporting" :aria-busy="exporting === item.format" @click="exportFile(item.format)">
             {{ t(item.label) }}
           </button>
@@ -253,7 +257,7 @@ function onMarker(marker: ChartMarker) {
           <span>{{ t("hist.samples") }}</span>
           <b class="mono">{{ summary ? t("hist.minutes", { n: summary.minutes }) : "—" }}</b>
           <div class="bar-track">
-            <div class="bar-fill" :style="{ width: Math.min(100, (summary?.minutes ?? 0) / (days[range] * 1440) * 100) + '%' }"></div>
+            <div class="bar-fill" :style="{ transform: `scaleX(${Math.min(1, (summary?.minutes ?? 0) / (days[range] * 1440))})` }"></div>
           </div>
         </div>
       </div>
@@ -265,83 +269,15 @@ function onMarker(marker: ChartMarker) {
         <p v-else class="empty">{{ loading ? "…" : t("hist.noData") }}</p>
       </section>
 
-      <section class="card">
-        <div class="head">
-          <h2>{{ t("hist.spikes") }}</h2><span class="badge mono">{{ spikes.length }}</span>
-          <span v-if="spikes.length" class="t-sub">{{ t("hist.spikeHint") }}</span>
-          <div v-if="spikes.length > limit" class="t-right mono">
-            <button class="btn" :disabled="!spikePage" @click="spikePage--">‹</button>
-            {{ spikePage + 1 }} / {{ Math.ceil(spikes.length / limit) }}
-            <button class="btn" :disabled="(spikePage + 1) * limit >= spikes.length" @click="spikePage++">›</button>
-          </div>
-        </div>
-        <div v-if="spikes.length" class="events">
-          <button v-for="s in visibleSpikes" :id="'event-' + s.ts" :key="s.ts" class="event"
-            :aria-pressed="s.ts === selectedTs" @click="select(s.ts)">
-            <time class="mono">{{ time(s.ts) }}</time>
-            <span class="badge" :class="danger(s.kind) ? 'red' : 'orange'">{{ kindLabel(s.kind) }}</span>
-            <span class="summary mono" :title="s.summary">{{ s.summary }}</span>
-            <span>{{ s.ts === selectedTs ? "●" : "›" }}</span>
-          </button>
-        </div>
-        <p v-else class="empty">{{ loading ? "…" : t("hist.noSpikes") }}</p>
-
-        <Transition name="expand" @after-enter="revealPanel">
-          <div v-if="selected" ref="panel" class="snapshot-wrap" aria-live="polite">
-            <div class="snapshot-clip">
-              <div :key="selected.ts" class="snapshot">
-                <div class="head">
-                  <h2>{{ zh ? "尖峰归因快照" : "Spike snapshot" }} · <span class="mono">Top 5</span></h2>
-                  <span class="badge accent">{{ kindLabel(selected.kind) }}</span>
-                  <time class="mono">{{ time(selected.ts) }}</time>
-                  <button class="btn ghost t-right" @click="selectedTs = undefined">{{ t("common.close") }}</button>
-                </div>
-                <p class="mono selectable">{{ selected.summary }}</p>
-                <div class="table-card">
-                  <table>
-                    <thead><tr>
-                      <th>{{ t("proc.col.name") }}</th>
-                      <th style="width: 11%">PID</th>
-                      <th style="width: 12%">CPU</th>
-                      <th style="width: 15%">{{ t("ov.mem") }}</th>
-                      <th style="width: 17%">{{ t("proc.col.disk") }}</th>
-                      <th style="width: 17%">{{ t("ov.net") }}</th>
-                    </tr></thead>
-                    <tbody>
-                      <tr v-for="p in selected.topProcs.slice(0, 5)" :key="p.pid" class="mono"
-                        :title="t('net.jumpProc') + ' · ' + p.name" @click="drillToProcess({ pid: p.pid })">
-                        <td>
-                          <button class="inspect" :aria-label="t('net.jumpProc') + ' · ' + p.name + ' · PID ' + p.pid">
-                            <span>{{ p.name }}</span><span aria-hidden="true">↗</span>
-                          </button>
-                        </td>
-                        <td>{{ p.pid }}</td>
-                        <td :style="{ color: pctColor(p.cpu) }">{{ percent(p.cpu) }}</td>
-                        <td>{{ fmtBytes(p.mem) }}</td>
-                        <td>{{ fmtSpeed(p.diskBps) }}</td>
-                        <td>{{ fmtSpeed(p.netBps) }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                  <p v-if="!selected.topProcs.length" class="empty">{{ t("common.none") }}</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        </Transition>
-      </section>
-
       <template v-if="stats.length">
-        <div class="pair">
-          <section class="card">
-            <h2>{{ t("proc.col.disk") }}</h2>
-            <TelemetryChart :series="disk" time-mode="datetime" :fmt="fmtSpeedCompact" />
-          </section>
-          <section class="card">
-            <h2>{{ t("ov.card.net") }}</h2>
-            <TelemetryChart :series="network" time-mode="datetime" :fmt="fmtSpeedCompact" />
-          </section>
-        </div>
+        <section class="card twin">
+          <h2>{{ t("proc.col.disk") }}</h2>
+          <TelemetryChart :series="disk" time-mode="datetime" :fmt="fmtSpeedCompact" />
+        </section>
+        <section class="card twin">
+          <h2>{{ t("ov.card.net") }}</h2>
+          <TelemetryChart :series="network" time-mode="datetime" :fmt="fmtSpeedCompact" />
+        </section>
         <section v-if="gpu[0].data.length" class="card">
           <h2>{{ t("ov.gpu") }}</h2>
           <TelemetryChart :series="gpu" :y-max="100" time-mode="datetime" :fmt="percent" />
@@ -351,34 +287,119 @@ function onMarker(marker: ChartMarker) {
 
       <section class="card">
         <div class="head">
-          <h2>{{ t("hist.alerts") }}</h2>
+          <h2>
+            <button class="btn ghost sm fold" :aria-expanded="spikesOpen" @click="spikesOpen = !spikesOpen">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="m3 6 5 5 5-5" />
+              </svg>
+              {{ t("hist.spikes") }}
+            </button>
+          </h2>
+          <span class="badge mono">{{ spikes.length }}</span>
+          <span v-if="spikes.length" class="t-sub">{{ t("hist.spikeHint") }}</span>
+          <div v-if="spikesOpen && spikes.length > limit" class="t-right mono">
+            <button class="btn sm icon-only" :disabled="!spikePage" @click="spikePage--">‹</button>
+            {{ spikePage + 1 }} / {{ Math.ceil(spikes.length / limit) }}
+            <button class="btn sm icon-only" :disabled="(spikePage + 1) * limit >= spikes.length" @click="spikePage++">›</button>
+          </div>
+        </div>
+        <Transition name="expand">
+          <div v-show="spikesOpen">
+            <div v-if="spikes.length" class="events">
+              <button v-for="s in visibleSpikes" :id="'event-' + s.ts" :key="s.ts" class="event"
+                :aria-pressed="s.ts === selectedTs" @click="select(s.ts)">
+                <time class="mono">{{ time(s.ts) }}</time>
+                <span class="badge" :class="danger(s.kind) ? 'red' : 'orange'">{{ kindLabel(s.kind) }}</span>
+                <span class="summary mono" :title="s.summary">{{ s.summary }}</span>
+                <span>{{ s.ts === selectedTs ? "●" : "›" }}</span>
+              </button>
+            </div>
+            <p v-else class="empty">{{ loading ? "…" : t("hist.noSpikes") }}</p>
+
+            <Transition name="expand" @after-enter="revealPanel">
+              <div v-if="selected" ref="panel" class="snapshot-wrap" aria-live="polite">
+                <div class="snapshot-clip">
+                  <div :key="selected.ts" class="snapshot">
+                    <div class="head">
+                      <h2>{{ zh ? "尖峰归因快照" : "Spike snapshot" }} · <span class="mono">Top 5</span></h2>
+                      <span class="badge accent">{{ kindLabel(selected.kind) }}</span>
+                      <time class="mono">{{ time(selected.ts) }}</time>
+                      <button class="btn sm ghost t-right" @click="selectedTs = undefined">{{ t("common.close") }}</button>
+                    </div>
+                    <p class="mono selectable">{{ selected.summary }}</p>
+                    <div class="table-card">
+                      <table>
+                        <thead><tr>
+                          <th>{{ t("proc.col.name") }}</th>
+                          <th style="width: 11%">PID</th>
+                          <th style="width: 12%">CPU</th>
+                          <th style="width: 15%">{{ t("ov.mem") }}</th>
+                          <th style="width: 17%">{{ t("proc.col.disk") }}</th>
+                          <th style="width: 17%">{{ t("ov.net") }}</th>
+                        </tr></thead>
+                        <tbody>
+                          <tr v-for="p in selected.topProcs.slice(0, 5)" :key="p.pid" class="mono"
+                            :title="t('net.jumpProc') + ' · ' + p.name" @click="drillToProcess({ pid: p.pid })">
+                            <td>
+                              <button class="inspect" :aria-label="t('net.jumpProc') + ' · ' + p.name + ' · PID ' + p.pid">
+                                <span>{{ p.name }}</span><span aria-hidden="true">↗</span>
+                              </button>
+                            </td>
+                            <td>{{ p.pid }}</td>
+                            <td :style="{ color: pctColor(p.cpu) }">{{ percent(p.cpu) }}</td>
+                            <td>{{ fmtBytes(p.mem) }}</td>
+                            <td>{{ fmtSpeed(p.diskBps) }}</td>
+                            <td>{{ fmtSpeed(p.netBps) }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                      <p v-if="!selected.topProcs.length" class="empty">{{ t("common.none") }}</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+          </div>
+        </Transition>
+      </section>
+
+      <section class="card">
+        <div class="head">
+          <h2>
+            <button class="btn ghost sm fold" :aria-expanded="alertsOpen" @click="alertsOpen = !alertsOpen">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="m3 6 5 5 5-5" />
+              </svg>
+              {{ t("hist.alerts") }}
+            </button>
+          </h2>
           <span class="t-sub mono">{{ zh ? "最近 200 条 · 全部时段" : "Last 200 · All periods" }}</span>
-          <button class="btn danger t-right" :disabled="!alerts.length || clearing" @click="clearDialog?.showModal()">
+          <button class="btn sm danger t-right" :disabled="!alerts.length || clearing" @click="clearDialog = true">
             {{ t("common.clear") }}
           </button>
         </div>
-        <div v-if="alerts.length" class="events">
-          <div v-for="entry in alerts" :key="entry.ts" class="event">
-            <time class="mono">{{ time(entry.ts) }}</time>
-            <span class="badge orange">{{ entry.rule }}</span>
-            <span class="summary selectable mono" :title="entry.message">{{ entry.message }}</span>
+        <Transition name="expand">
+          <div v-show="alertsOpen">
+            <div v-if="alerts.length" class="events">
+              <div v-for="entry in alerts" :key="entry.ts" class="event">
+                <time class="mono">{{ time(entry.ts) }}</time>
+                <span class="badge orange">{{ entry.rule }}</span>
+                <span class="summary selectable mono" :title="entry.message">{{ entry.message }}</span>
+              </div>
+            </div>
+            <p v-else class="empty">{{ t("hist.noAlerts") }}</p>
           </div>
-        </div>
-        <p v-else class="empty">{{ t("hist.noAlerts") }}</p>
+        </Transition>
       </section>
     </div>
-    <dialog ref="clearDialog" class="card">
-      <p>{{ zh ? "清空全部时段的告警日志？此操作无法撤销。" : "Clear all alert logs? This cannot be undone." }}</p>
-      <div class="head">
-        <button class="btn t-right" autofocus :disabled="clearing" @click="clearDialog?.close()">{{ t("common.cancel") }}</button>
-        <button class="btn danger" :disabled="clearing" @click="clearLog">{{ t("common.clear") }}</button>
-      </div>
-    </dialog>
+    <DangerDialog v-if="clearDialog" :title="t('hist.alerts')" :confirm-label="t('common.clear')"
+      :busy="clearing" @cancel="clearDialog = false" @confirm="clearLog">
+      {{ zh ? "清空全部时段的告警日志？此操作无法撤销。" : "Clear all alert logs? This cannot be undone." }}
+    </DangerDialog>
   </div>
 </template>
 
 <style scoped>
-.toolbar { flex-wrap: wrap; }
 .toolbar .t-right { gap: 7px; }
 .report-actions { display: flex; }
 .report-actions .btn { color: var(--accent); }
@@ -387,22 +408,30 @@ function onMarker(marker: ChartMarker) {
 .report-actions .btn:hover { z-index: 1; }
 .toolbar .btn[aria-busy="true"] { opacity: 1; }
 .toolbar .btn[aria-busy="true"]::before { content: ""; width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin-linear calc(var(--t-slow) * 2) linear infinite; }
-.page-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-.kpis, .pair { display: grid; gap: 10px; }
-.pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.kpis { grid-template-columns: repeat(4, minmax(0, 1fr)) 1.15fr 1.25fr; }
+.page-body { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--gap); }
+.page-body > * { grid-column: span 12; }
+.page-body > .twin { grid-column: span 6; }
+.kpis { display: grid; gap: var(--gap); grid-template-columns: repeat(6, minmax(0, 1fr)); }
+@media (max-width: 1150px) {
+  .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .toolbar .btn { padding-inline: 7px; }
+}
 .kpis .card { padding: 11px 12px; font-size: 11.5px; color: var(--text-2); }
-.kpis b { display: block; margin-top: 9px; font-weight: 600; font-size: clamp(15px, 1.5vw, 21px); color: var(--text-1); white-space: nowrap; }
+.kpis b { display: block; margin-top: 9px; font-weight: 600; font-size: clamp(15px, 1.4vw, 20px); color: var(--text-1); white-space: nowrap; }
 .kpis .bar-track { margin-top: 6px; height: 3px; }
 .bar-fill { background: var(--accent); }
 .totals { margin-top: 6px; display: grid; gap: 3px; color: var(--accent); font-size: 12px; }
 .totals span:first-child { color: var(--green); }
+.fold.btn { font: inherit; color: inherit; padding-inline: 3px; margin-left: -3px; }
+.fold svg { transition: transform var(--t-fast) var(--ease); }
+.fold[aria-expanded="false"] svg { transform: rotate(-90deg); }
 .head { display: flex; align-items: center; gap: 9px; }
-h2 { margin: 0; font-size: 13px; font-weight: 600; white-space: nowrap; }
+section > h2 { margin-bottom: 8px; }
+h2 { margin: 0; line-height: var(--ctrl-h-sm); font-size: var(--title-card); font-weight: 600; white-space: nowrap; }
 .empty { text-align: center; padding: 12px; color: var(--text-3); font-size: 12px; }
 .events, .table-card { max-height: 194px; overflow: hidden auto; }
 .events { margin-top: 10px; }
-.event { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px; font-size: 12px; font-family: inherit; text-align: left; color: var(--text-1); background: transparent; border: none; border-top: 1px solid var(--line); transition: background var(--t-fast); }
+.event { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px; font-size: 12px; font-family: inherit; text-align: left; color: var(--text-1); background: transparent; border: none; border-top: 1px solid var(--line); }
 time { flex: none; color: var(--text-2); font-size: 11.5px; }
 .event:hover { background: var(--bg-hover); }
 .event[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
@@ -410,13 +439,13 @@ time { flex: none; color: var(--text-2); font-size: 11.5px; }
 .snapshot-wrap { display: grid; grid-template-rows: 1fr; scroll-margin: 65px 0 15px; }
 .snapshot-clip { overflow: hidden; min-height: 0; }
 .snapshot { margin-top: 10px; border: 1px solid var(--accent); background: var(--bg-inset); border-radius: 7px; padding: 11px; }
-.snapshot tbody tr { cursor: pointer; transition: background var(--t-fast) var(--ease); }
+.snapshot tbody tr { cursor: pointer; }
 .snapshot tbody tr:hover, .snapshot tbody tr:focus-within { background: var(--accent-soft); }
 .inspect { display: flex; gap: 6px; align-items: center; max-width: 100%; padding: 0; border: 0; background: none; font: inherit; color: var(--accent); cursor: pointer; }
 .inspect span:first-child { overflow: hidden; text-overflow: ellipsis; }
 @media (prefers-reduced-motion: no-preference) {
-  .expand-enter-active, .expand-leave-active { transition: grid-template-rows var(--t-med) var(--ease), opacity var(--t-med) var(--ease); }
-  .expand-enter-from, .expand-leave-to { grid-template-rows: 0fr; opacity: 0; }
+  .expand-enter-active, .expand-leave-active { transition: transform var(--t-med) var(--ease), opacity var(--t-med) var(--ease); }
+  .expand-enter-from, .expand-leave-to { transform: translateY(-6px); opacity: 0; }
   .snapshot { animation: snapshot-in var(--t-med) var(--ease); }
   @keyframes snapshot-in { from { opacity: 0; transform: translateX(10px); } }
 }
@@ -425,7 +454,5 @@ table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 11.5px; 
 th, td { padding: 7px 9px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
 th { position: sticky; top: 0; z-index: 1; background: var(--bg-panel); color: var(--text-2); font-weight: 500; }
 th:first-child, td:first-child { text-align: left; }
-dialog { color: var(--text-1); }
-dialog::backdrop { background: color-mix(in srgb, var(--bg) 68%, transparent); }
 .err-banner { position: sticky; top: 55px; z-index: 3; background: var(--bg-elevated); }
 </style>

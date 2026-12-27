@@ -3,11 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import { i18n, t } from "../i18n";
 import {
-  drillToProcess, getHistorySlice, goPage, latest, live, MAX_POINTS,
+  drillToProcess, getHistorySince, goPage, latest, live,
   pushToast, settingsState, staticInfo, tick, updateSettings,
 } from "../store";
 import { palette } from "../theme";
-import type { NetSample, OverviewLayout, Sample } from "../types";
+import type { NetSample, OverviewLayout, HistoryPoint } from "../types";
 import { fmtBytes, fmtMhz, fmtSpeed, fmtSpeedCompact, fmtUptime, pctColor } from "../utils";
 import Seg from "./Seg.vue";
 import TelemetryChart, { type ChartSeries } from "./charts/TelemetryChart.vue";
@@ -53,13 +53,13 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside));
 const samples = computed(() => {
   void tick.value;
   const cutoff = (latest.value?.ts ?? 0) - range.value * 1000;
-  return getHistorySlice(MAX_POINTS).filter(s => s.ts >= cutoff);
+  return getHistorySince(cutoff);
 });
-const points = (read: (s: Sample) => number): [number, number][] =>
+const points = (read: (s: HistoryPoint) => number): [number, number][] =>
   samples.value.map(s => [s.ts, read(s)]);
 const percent = (value: number) => `${Math.round(value)}%`;
 const ratio = (value: number, total: number) => total > 0 ? 100 * value / total : 0;
-const fill = (pct: number) => ({ width: percent(Math.min(100, Math.max(0, pct))), background: pctColor(pct) });
+const fill = (pct: number) => ({ transform: `scaleX(${Math.min(1, Math.max(0, pct / 100))})`, background: pctColor(pct) });
 const cpuSeries = computed<ChartSeries[]>(() => [
   { name: "CPU", color: palette.value.blue, data: points(s => s.cpuTotal), area: true },
 ]);
@@ -87,7 +87,7 @@ const gpuSeries = computed<ChartSeries[]>(() => {
   const data: [number, number][] = [];
   const index = gpuIndex.value, name = gpu.value?.name;
   for (const s of samples.value) {
-    const device = s.gpus?.[index] ?? s.gpu;
+    const device = s.gpus[index];
     if (device && device.name === name) data.push([s.ts, device.util]);
   }
   return [{ name: "GPU", color: palette.value.teal, area: true, data }];
@@ -112,14 +112,14 @@ const active = computed(() => nets.value.reduce<NetSample | null>((best, n) => {
   return !best || speed > best.rxBps + best.txBps ? n : best;
 }, null));
 
-function traffic(list: NetSample[], name = "") {
+function traffic(list: (HistoryPoint["nets"][number] & Partial<NetSample>)[], name = "") {
   let rx = 0, tx = 0, received = 0, sent = 0;
   for (const n of list) {
     if (name && name !== n.name) continue;
     rx += n.rxBps;
     tx += n.txBps;
-    received += n.totalRx;
-    sent += n.totalTx;
+    received += n.totalRx ?? 0;
+    sent += n.totalTx ?? 0;
   }
   return { rx, tx, received, sent };
 }
@@ -144,7 +144,7 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page">
     <header class="toolbar">
       <h1>{{ t("ov.title") }}</h1>
       <span v-if="staticInfo" class="t-sub" :title="staticInfo.cpuBrand">{{ staticInfo.cpuBrand }}</span>
@@ -153,7 +153,7 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
         <span class="live" :class="{ on: live }"><i />{{ t(live ? "ov.live" : "ov.connecting") }}</span>
         <Seg v-model="range" class="mono" :options="ranges" />
         <div ref="popup" class="popup" @keydown.esc="customizing = false">
-          <button class="btn" :aria-expanded="customizing" @click="customizing = !customizing">
+          <button class="btn" :class="{ 'is-active': customizing }" :aria-expanded="customizing" @click="customizing = !customizing">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
               <rect x="1.5" y="2" width="13" height="12" rx="2" /><path d="M7 2v12m0-7h7" />
             </svg>
@@ -215,10 +215,10 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
           </button>
         </div>
 
-        <section class="card wide">
+        <section class="card processor">
           <h2>CPU <span class="t-sub">{{ t("ov.cpuBrand") }}</span><b class="mono">{{ latest.cpuTotal.toFixed(1) }}%</b></h2>
           <TelemetryChart :series="cpuSeries" :revision="tick" :y-max="100" :height="150" :fmt="percent" />
-          <div class="cores mono" :class="{ compact: layout.compactCores }">
+          <div class="cores mono" :style="{ '--columns': Math.min(8, latest.cpuCores.length || 1) }" :class="{ compact: layout.compactCores }">
             <div v-for="(value, index) in latest.cpuCores" :key="index" :title="`CPU ${index} · ${value.toFixed(1)}%`">
               <div v-if="!layout.compactCores" class="line"><span>{{ index }}</span>{{ percent(value) }}</div>
               <div class="bar-track"><div class="bar-fill" :style="fill(value)" /></div>
@@ -258,8 +258,8 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
           </div>
         </section>
 
-        <section v-if="visible('topProcs')" class="card wide hotspots">
-          <h2>{{ t("ov.topProcs") }}<button class="btn ghost" @click="goPage('process')">{{ t("ov.viewAllProcs") }} →</button></h2>
+        <section v-if="visible('topProcs')" class="card hotspots">
+          <h2>{{ t("ov.topProcs") }}<button class="btn sm ghost" @click="goPage('process')">{{ t("ov.viewAllProcs") }} →</button></h2>
           <div class="hotspots-body">
             <table>
               <thead>
@@ -323,7 +323,7 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
           </template>
         </section>
 
-        <section v-if="visible('net')" class="card io">
+        <section v-if="visible('net')" class="card io network">
           <h2>{{ t("ov.card.net") }}<span class="t-sub" :title="adapter">{{ adapter || t("common.all") }}</span></h2>
           <TelemetryChart :series="netSeries" :revision="tick" :height="132" :fmt="fmtSpeedCompact" />
           <div class="line totals">
@@ -341,7 +341,7 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
           <div v-else class="empty">{{ t("ov.noAdapter") }}</div>
         </section>
 
-        <section v-if="visible('disk')" class="card io">
+        <section v-if="visible('disk')" class="card io disk">
           <h2>{{ t("ov.card.disk") }}<span class="badge">{{ t(physical ? "ov.diskPdh" : "ov.diskProc") }}</span></h2>
           <TelemetryChart :series="diskSeries" :revision="tick" :height="132" :fmt="fmtSpeedCompact" />
           <div v-if="physical" class="line totals">{{ t("ov.diskActive") }}<b class="mono">{{ latest.diskActivePct.toFixed(1) }}%</b></div>
@@ -383,7 +383,7 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
   .on i { animation: breathe calc(5 * var(--t-slow)) var(--ease) infinite; }
 }
 @keyframes breathe {
-  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 16%, transparent); }
+  50% { opacity: .5; transform: scale(.8); }
 }
 .popup { position: relative; }
 .choices {
@@ -406,24 +406,31 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
   border-radius: 4px;
   font-size: 12px;
 }
+.choices label { cursor: pointer; }
 .choices input { accent-color: var(--accent); }
 .choices label:last-child { border-top: 1px solid var(--line); }
 .choices label:hover, tbody tr:hover, .adapters button:hover, button.kpi:hover { background: var(--bg-hover); }
-.hotspots { align-self: flex-start; }
 .hotspots-body { min-height: 196px; height: 196px; }
 .hotspots thead tr { height: 31px; }
 .hotspots tbody tr { height: 33px; }
 .hotspots td, .hotspots th { padding-block: 0; }
-.hotspots td, .kpi strong, .cores .line { transition: color var(--t-med) var(--ease), transform var(--t-med) var(--ease); }
+.hotspots td, .kpi strong, .cores .line { transition: transform var(--t-med) var(--ease); }
 .hotspots tr:is(:hover, :focus-visible) td:first-child { color: var(--accent); transform: translateX(3px); }
-.bento { display: flex; gap: 12px; flex-wrap: wrap; }
-.bento > section { flex: 1 1 38%; }
-.bento > .wide { flex: 1.4 1 53%; }
-.bento > .io { flex: 1 1 44%; }
+.bento {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: var(--gap);
+}
+/* 每组独立配对，单卡默认占满整行。 */
+.bento > * { grid-column: span 12; }
+.processor:has(+ .graphics) { grid-column: span 8; }
+.processor + .graphics { grid-column: span 4; }
+.hotspots:has(+ .system) { grid-column: span 7; }
+.hotspots + .system { grid-column: span 5; }
+.network:has(+ .disk), .network + .disk { grid-column: span 6; }
 .metrics {
   display: grid;
-  grid-template-columns: 1fr 1.22fr 1fr 1fr;
-  flex-basis: 100%;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 0;
   overflow: hidden;
 }
@@ -437,18 +444,16 @@ const host = computed(() => visible("sysinfo") && staticInfo.value);
   flex-direction: column;
   align-items: stretch;
   justify-content: space-between;
-  gap: 5px;
+  gap: 7px;
   min-width: 0;
   white-space: nowrap;
   font-size: 11.5px;
   color: var(--text-2);
 }
 .kpi + .kpi { border-left: 1px solid var(--line); }
-.kpi { transition: background var(--t-fast), transform var(--t-med) var(--ease), box-shadow var(--t-med) var(--ease); }
-.kpi:hover {
-  transform: translateY(-1px);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent), inset 0 -5px 18px var(--accent-soft);
-}
+button.kpi:hover { color: var(--accent); }
+.kpi > .line:first-child { min-height: 20px; }
+.kpi > .line:nth-child(2) { min-height: 32px; }
 button.kpi { cursor: pointer; }
 .kpi strong { color: var(--text-1); font-size: clamp(21px, 2vw, 30px); letter-spacing: -.6px; }
 .kpi .rate { font-size: clamp(17px, 1.6vw, 24px); }
@@ -461,20 +466,20 @@ button.kpi { cursor: pointer; }
 .read { color: var(--orange); }
 .down { color: var(--green); }
 .up { color: var(--accent); }
-h2 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+h2 { min-height: var(--ctrl-h-sm); font-size: var(--title-card); margin: 0 0 8px; font-weight: 600; }
 h2 span { font-weight: 400; }
 h2 b, h2 button, .system h2 span, .io h2 span { margin-left: auto; }
 h2 b { font-size: 16px; }
 .cores {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(55px, 1fr));
-  gap: 8px 10px;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  gap: 8px;
   margin-top: 13px;
   max-height: 119px;
   overflow-y: auto;
 }
+.cores .line { gap: 2px; }
 .cores .line, .cores span { font-size: 10px; margin-bottom: 1px; }
-.cores .bar-fill { transition: width var(--t-slow) var(--ease), background-color var(--t-slow) var(--ease); }
 .compact { grid-template-columns: repeat(auto-fit, minmax(30px, 1fr)); gap: 5px; }
 .compact .bar-track { height: 9px; }
 .graphics { display: flex; flex-direction: column; }
@@ -494,7 +499,7 @@ h2 b { font-size: 16px; }
 }
 @keyframes switch-device { from { opacity: 0; transform: translateX(5px); } }
 .device { margin-bottom: 5px; font-size: 12px; color: var(--text-2); }
-.thermal { justify-content: space-between; margin-top: auto; padding-top: 13px; color: var(--text-2); font-size: 11px; }
+.thermal { flex-wrap: wrap; justify-content: space-between; margin-top: auto; padding-top: 13px; color: var(--text-2); font-size: 11px; }
 .thermal b, .sensors b { color: var(--text-1); }
 .empty {
   flex: 1;
@@ -513,7 +518,7 @@ th, td, .clip { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; 
 th, td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var(--line); }
 th { width: 17%; font-size: 11px; font-weight: 500; color: var(--text-2); background: var(--bg-panel); position: sticky; top: 0; z-index: 1; }
 th:first-child, td:first-child { width: 32%; text-align: left; font-family: var(--font-ui); }
-tbody tr { cursor: pointer; transition: background var(--t-fast); }
+tbody tr { cursor: pointer; }
 tbody tr:last-child td { border-bottom: 0; }
 dl {
   margin: 13px 0 0;
@@ -530,7 +535,7 @@ dd { margin: 0; text-align: right; }
 dl + .power, .system > * + .hint { margin-top: 11px; }
 .power .badge.green { color: var(--green); }
 .power b { white-space: nowrap; }
-.hint { font-size: 11px; }
+.hint { white-space: normal; line-height: 1.5; }
 .fans { gap: 6px; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); }
 .fan {
   display: grid;
@@ -571,6 +576,11 @@ dl + .power, .system > * + .hint { margin-top: 11px; }
 }
 @media (max-width: 1130px) {
   .kpi { padding: 10px; }
+  .kpi .commit { font-size: 9px; }
+  .hotspots .mono { font-size: 11px; }
+  .hotspots th:first-child { width: 27%; }
+  .hotspots th:nth-child(2) { width: 13%; }
+  .hotspots th:nth-child(n+3) { width: 20%; }
   .kpi .line > span { font-size: 10px; }
   td, th { padding-inline: 2px; }
   .line { gap: 4px; }

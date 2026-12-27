@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -20,6 +20,8 @@ import {
   goPage,
   initSettings,
   initTelemetry,
+  disposeTelemetry,
+  widgetVisible,
   latest,
   live,
   navState,
@@ -59,8 +61,28 @@ const pageComps: Record<PageId, unknown> = {
 const pageComp = computed(() => pageComps[navState.page]);
 const contentEl = ref<HTMLElement | null>(null);
 const showTop = ref(false);
-const widgetVisible = ref(true);
 const profileMenuOpen = ref(false);
+
+const navEl = ref<HTMLElement>();
+const indicatorY = ref(0);
+function alignIndicator() {
+  indicatorY.value = navEl.value?.querySelector<HTMLElement>(".active")?.offsetTop ?? 0;
+}
+onMounted(alignIndicator);
+watch(() => navState.page, alignIndicator, { flush: "post" });
+
+// 侧栏只重排一次，随后用位移衔接内容区，避免连续触发图表和虚拟表格的尺寸监听。
+watch(() => navState.sidebarCollapsed, async () => {
+  const el = contentEl.value;
+  if (!el || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const left = el.offsetLeft;
+  await nextTick();
+  const style = getComputedStyle(el);
+  el.animate([{ transform: `translateX(${left - el.offsetLeft}px)` }, { transform: "none" }], {
+    duration: parseFloat(style.getPropertyValue("--t-med")) * 1000,
+    easing: style.getPropertyValue("--ease").trim(),
+  });
+});
 
 const themeIdx = computed(() => ["auto", "light", "dark"].indexOf(theme.mode));
 
@@ -108,6 +130,7 @@ async function toggleWidget(): Promise<void> {
 watch(
   () => navState.page,
   (p) => {
+    profileMenuOpen.value = false;
     contentEl.value?.scrollTo(0, 0);
     reportUiDemand(p === "process");
   }
@@ -118,7 +141,7 @@ function onScroll(): void {
 }
 
 function toTop(): void {
-  contentEl.value?.scrollTo({ top: 0, behavior: "smooth" });
+  contentEl.value?.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 }
 
 function onDocClick(e: MouseEvent): void {
@@ -152,6 +175,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  disposeTelemetry();
   unlistenWidgetVis?.();
   unlistenWidgetVis = null;
   unlistenAutoProfile?.();
@@ -210,10 +234,11 @@ onBeforeUnmount(() => {
         </button>
 
         <!-- 情景模式下拉 -->
-        <div class="profile-wrap">
+        <div class="profile-wrap" @keydown.esc="profileMenuOpen = false">
           <button
             type="button"
             class="tb-pill"
+            :aria-expanded="profileMenuOpen"
             :class="{ hot: settingsState.data.activeProfile !== 'default' }"
             @click="profileMenuOpen = !profileMenuOpen"
           >
@@ -270,13 +295,15 @@ onBeforeUnmount(() => {
 
     <div class="body">
       <aside class="sidebar" :class="{ collapsed: navState.sidebarCollapsed }">
-        <nav class="nav">
+        <nav ref="navEl" class="nav">
+          <i class="nav-indicator" aria-hidden="true" :style="{ transform: `translateY(${indicatorY}px)` }" />
           <button
             v-for="n in navs"
             :key="n.id"
             type="button"
             class="nav-item"
             :class="{ active: navState.page === n.id }"
+            :aria-current="navState.page === n.id ? 'page' : undefined"
             :title="navState.sidebarCollapsed ? t(`nav.${n.id}`) : undefined"
             @click="goPage(n.id)"
           >
@@ -290,7 +317,7 @@ onBeforeUnmount(() => {
                 stroke-linejoin="round"
               />
             </svg>
-            <span v-if="!navState.sidebarCollapsed" class="nav-label">{{ t(`nav.${n.id}`) }}</span>
+            <span class="nav-label">{{ t(`nav.${n.id}`) }}</span>
           </button>
         </nav>
 
@@ -358,8 +385,8 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <main ref="contentEl" class="content">
-        <Transition name="page" mode="out-in">
+      <main ref="contentEl" class="content" :class="{ fixed: ['process', 'netstat', 'services', 'startup'].includes(navState.page) }">
+        <Transition name="page">
           <component :is="pageComp" :key="navState.page" />
         </Transition>
       </main>
@@ -392,7 +419,7 @@ onBeforeUnmount(() => {
   --line-strong: #cccac2;
   --text-1: #171a1f;
   --text-2: #565f69;
-  --text-3: #8c95a0;
+  --text-3: #697481;
   --accent: #1b6be0;
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --green: #169457;
@@ -402,6 +429,20 @@ onBeforeUnmount(() => {
   --purple: #7c52d6;
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "SF Mono", ui-monospace, monospace;
+  --ctrl-h: 28px;
+  --ctrl-h-sm: 24px;
+  --page-pad-x: 20px;
+  --page-pad-y: 16px;
+  --gap: 14px;
+  --radius-card: 10px;
+  --radius-ctrl: 7px;
+  --title-page: 15px;
+  --title-card: 13px;
+  --caption: 11.5px;
+  --toolbar-h: 48px;
+  --subbar-h: 49px;
+  --t-page: 160ms;
+  --ease-spring: cubic-bezier(.22, 1.16, .36, 1);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --t-fast: 0.14s;
   --t-med: 0.24s;
@@ -420,7 +461,7 @@ onBeforeUnmount(() => {
   --line-strong: #353e4c;
   --text-1: #e6eaef;
   --text-2: #98a2ae;
-  --text-3: #626c78;
+  --text-3: #8894a4;
   --accent: #4da3ff;
   --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
   --green: #3dd080;
@@ -487,10 +528,9 @@ textarea,
 .card {
   background: var(--bg-panel);
   border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 13px 15px;
+  border-radius: var(--radius-card);
+  padding: 14px 16px;
   min-width: 0;
-  transition: border-color var(--t-fast) ease;
 }
 .card:hover {
   border-color: var(--line-strong);
@@ -506,19 +546,22 @@ textarea,
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 18px;
+  height: var(--toolbar-h);
+  flex: none;
+  padding: 0 var(--page-pad-x);
+  white-space: nowrap;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
 .toolbar h1 {
   margin: 0;
-  font-size: 14.5px;
+  font-size: var(--title-page);
   font-weight: 600;
   letter-spacing: 0.1px;
   white-space: nowrap;
 }
 .t-sub {
-  font-size: 11.5px;
+  font-size: var(--caption);
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -532,32 +575,81 @@ textarea,
   flex: 0 0 auto;
 }
 .page-body {
-  padding: 14px 18px 20px;
+  padding: var(--page-pad-y) var(--page-pad-x) 56px;
 }
+.workbench, .workbench > .page-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.workbench { height: 100%; }
+.workbench > .page-body { flex: 1; padding-bottom: var(--page-pad-y); }
+.subbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--subbar-h);
+  flex: none;
+  padding: 10px var(--page-pad-x);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.subbar > :first-child { margin-right: auto; }
+.workbench .table-card {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden auto;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+.workbench .table-card > table {
+  width: 100%;
+  table-layout: fixed;
+  border-spacing: 0;
+  font-size: 12px;
+}
+:where(.workbench .table-card) :is(th, td) {
+  padding: 0 10px;
+  height: var(--row-height, 36px);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-bottom: 1px solid var(--line);
+}
+:where(.workbench .table-card) th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-inset);
+  color: var(--text-2);
+  font-size: var(--caption);
+  font-weight: 500;
+}
+.workbench .table-card tbody tr:last-child td { border-bottom: 0; }
+.workbench .table-card tbody tr:not(.spacer, .selected):hover { background: var(--bg-hover); }
+.workbench .table-card .empty { padding: 36px 0; text-align: center; color: var(--text-3); }
+.row-move { transition: transform var(--t-med) var(--ease); }
+.row-enter-active, .row-leave-active { transition: opacity var(--t-fast); }
+.row-enter-from, .row-leave-to { opacity: 0; }
 
-/* 页面切换与入场 */
-.page-enter-active {
-  transition: opacity 0.16s ease, transform 0.16s var(--ease);
+/* 离场页脱离文档流，避免两个页面叠加撑高滚动区域。 */
+.page-enter-active, .page-leave-active {
+  transition: opacity var(--t-page) var(--ease), transform var(--t-page) var(--ease);
 }
-.page-leave-active {
-  transition: opacity 0.08s ease;
-}
-.page-enter-from {
-  opacity: 0;
-  transform: translateY(4px);
-}
-.page-leave-to {
-  opacity: 0;
-}
+.page-leave-active { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.page-enter-from { opacity: 0; transform: translateY(6px); }
+.page-leave-to { opacity: 0; transform: translateY(-3px); }
 
 .rise > * {
-  animation: rise 0.32s var(--ease) backwards;
+  animation: rise var(--t-page) var(--ease) backwards;
 }
-.rise > *:nth-child(2) { animation-delay: 35ms; }
-.rise > *:nth-child(3) { animation-delay: 70ms; }
-.rise > *:nth-child(4) { animation-delay: 105ms; }
-.rise > *:nth-child(5) { animation-delay: 140ms; }
-.rise > *:nth-child(n + 6) { animation-delay: 175ms; }
+.rise > *:nth-child(2) { animation-delay: 15ms; }
+.rise > *:nth-child(3) { animation-delay: 30ms; }
+.rise > *:nth-child(4) { animation-delay: 45ms; }
+.rise > *:nth-child(5) { animation-delay: 60ms; }
+.rise > *:nth-child(n + 6) { animation-delay: 75ms; }
 @keyframes rise {
   from {
     opacity: 0;
@@ -566,13 +658,20 @@ textarea,
 }
 
 /* ══════════ 通用交互控件 ══════════ */
+button, select, input:is([type="checkbox"], [type="range"]) { cursor: pointer; }
+button { transition: transform var(--t-fast) var(--ease); }
+button:disabled, input:disabled, select:disabled { cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:enabled:active { transform: scale(.97); }
 .seg {
+  height: var(--ctrl-h);
+  flex: none;
   position: relative;
   display: inline-flex;
   gap: 2px;
   background: var(--bg-inset);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-ctrl);
   padding: 2px;
 }
 .seg .seg-thumb {
@@ -584,7 +683,7 @@ textarea,
   background: var(--bg-panel);
   border: 1px solid var(--line-strong);
   pointer-events: none;
-  transition: transform var(--t-med) var(--ease), width var(--t-med) var(--ease);
+  transition: transform var(--t-med) var(--ease-spring);
 }
 .seg button {
   position: relative;
@@ -592,44 +691,45 @@ textarea,
   border: none;
   background: transparent;
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: var(--caption);
   font-family: inherit;
-  padding: 3px 9px;
+  padding: 0 9px;
+  font-weight: 500;
   border-radius: 4px;
-  cursor: default;
   white-space: nowrap;
-  transition: color var(--t-fast);
 }
 .seg button:hover {
   color: var(--text-1);
 }
 .seg button.active {
-  color: var(--text-1);
-  font-weight: 600;
+  color: var(--accent);
+  text-shadow: 0 0 .3px currentColor;
 }
 
 .btn {
+  --h: var(--ctrl-h);
+  height: var(--h);
+  justify-content: center;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   background: var(--bg-panel);
   border: 1px solid var(--line-strong);
   color: var(--text-1);
-  border-radius: 6px;
-  font-size: 11.5px;
+  border-radius: var(--radius-ctrl);
+  font-size: var(--caption);
   font-family: inherit;
-  padding: 4px 10px;
-  cursor: default;
+  padding: 0 10px;
   white-space: nowrap;
-  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast), transform 0.1s;
 }
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
   border-color: var(--text-3);
 }
-.btn:active:not(:disabled) {
-  transform: scale(0.97);
-}
+.btn.sm { --h: var(--ctrl-h-sm); padding-inline: 8px; }
+.btn.icon-only { width: var(--h); padding: 0; flex: none; }
+.btn.mono { font-family: var(--font-mono); }
+.btn.subtle { background: var(--bg-inset); color: var(--text-2); border-color: var(--line); }
 .btn:disabled {
   opacity: 0.45;
 }
@@ -639,8 +739,7 @@ textarea,
   color: #fff;
 }
 .btn.primary:hover:not(:disabled) {
-  filter: brightness(1.08);
-  background: var(--accent);
+  background: color-mix(in srgb, var(--accent) 90%, var(--text-1));
   border-color: var(--accent);
 }
 .btn.danger {
@@ -661,6 +760,11 @@ textarea,
   color: var(--text-1);
 }
 
+.btn.is-active, .btn.is-active:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
 .switch {
   flex: 0 0 auto;
   width: 36px;
@@ -669,8 +773,6 @@ textarea,
   border: 1px solid var(--line-strong);
   background: var(--bg-inset);
   position: relative;
-  cursor: default;
-  transition: background var(--t-med) ease, border-color var(--t-med) ease;
   padding: 0;
 }
 .switch .knob {
@@ -681,7 +783,7 @@ textarea,
   height: 14px;
   border-radius: 50%;
   background: var(--text-3);
-  transition: transform 0.18s var(--ease), background var(--t-med) ease;
+  transition: transform var(--t-med) var(--ease);
 }
 .switch.on {
   background: var(--accent);
@@ -696,15 +798,15 @@ textarea,
 }
 
 .search {
+  height: var(--ctrl-h);
+  min-width: 0;
   background: var(--bg-inset);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-ctrl);
   color: var(--text-1);
   font-size: 12px;
   font-family: inherit;
   padding: 5px 10px;
-  outline: none;
-  transition: border-color var(--t-fast), background var(--t-fast);
 }
 .search::placeholder {
   color: var(--text-3);
@@ -767,13 +869,14 @@ textarea,
 .bar-fill {
   height: 100%;
   border-radius: 3px;
-  transition: width 0.42s var(--ease), background 0.42s var(--ease);
+  transform-origin: left;
+  transition: transform var(--t-med) var(--ease);
 }
 
 .err-banner {
   margin-bottom: 10px;
   padding: 8px 12px;
-  border-radius: 6px;
+  border-radius: var(--radius-ctrl);
   border: 1px solid color-mix(in srgb, var(--red) 45%, transparent);
   background: color-mix(in srgb, var(--red) 10%, transparent);
   color: var(--red);
@@ -786,8 +889,7 @@ textarea,
 
 /* ══════════ 精密微动效基类 ══════════ */
 @keyframes pulse-dot {
-  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 42%, transparent); }
-  50% { box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 0%, transparent); }
+  50% { opacity: .55; transform: scale(.85); }
 }
 @keyframes spin-linear {
   from { transform: rotate(0deg); }
@@ -800,13 +902,13 @@ textarea,
   animation: spin-linear var(--fan-dur, 1.4s) linear infinite;
   transform-origin: center;
 }
-.freeze-pill {
-  border-color: color-mix(in srgb, var(--orange) 50%, transparent) !important;
-  background: color-mix(in srgb, var(--orange) 13%, transparent) !important;
-  color: var(--orange) !important;
-}
 @media (prefers-reduced-motion: reduce) {
-  .pulse-dot, .spin-fan { animation: none !important; }
+  *, *::before, *::after, *::backdrop {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+  button:enabled:active { transform: none !important; }
 }
 </style>
 
@@ -896,16 +998,14 @@ textarea,
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 25px;
+  height: 26px;
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-ctrl);
   border: 1px solid var(--line);
   background: var(--bg-inset);
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: var(--caption);
   font-family: inherit;
-  cursor: default;
-  transition: border-color var(--t-fast), color var(--t-fast), background var(--t-fast);
 }
 .tb-cmd:hover {
   border-color: var(--line-strong);
@@ -928,16 +1028,14 @@ textarea,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 25px;
+  height: 26px;
   padding: 0 9px;
-  border-radius: 5px;
+  border-radius: var(--radius-ctrl);
   border: 1px solid var(--line);
   background: var(--bg-inset);
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: var(--caption);
   font-family: inherit;
-  cursor: default;
-  transition: border-color var(--t-fast), color var(--t-fast);
 }
 .tb-pill:hover {
   border-color: var(--line-strong);
@@ -958,6 +1056,7 @@ textarea,
   background: var(--accent);
 }
 .profile-menu {
+  transform-origin: top right;
   position: absolute;
   right: 0;
   top: calc(100% + 6px);
@@ -966,7 +1065,7 @@ textarea,
   border-radius: 8px;
   background: var(--bg-elevated);
   border: 1px solid var(--line-strong);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--text-1) 10%, transparent);
   z-index: 30;
 }
 .pm-item {
@@ -975,10 +1074,9 @@ textarea,
   background: transparent;
   text-align: left;
   padding: 7px 9px;
-  border-radius: 6px;
+  border-radius: var(--radius-ctrl);
   font-family: inherit;
   color: var(--text-1);
-  cursor: default;
 }
 .pm-item:hover {
   background: var(--bg-hover);
@@ -1006,8 +1104,8 @@ textarea,
 
 .tb-ico-btn {
   width: 26px;
-  height: 25px;
-  border-radius: 5px;
+  height: 26px;
+  border-radius: var(--radius-ctrl);
   border: 1px solid var(--line);
   background: var(--bg-inset);
   color: var(--text-3);
@@ -1015,8 +1113,6 @@ textarea,
   align-items: center;
   justify-content: center;
   padding: 0;
-  cursor: default;
-  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast);
 }
 .tb-ico-btn:hover {
   color: var(--text-1);
@@ -1030,21 +1126,21 @@ textarea,
 
 .win-controls {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   height: 100%;
   margin-left: 4px;
 }
 .win-btn {
-  width: 44px;
+  height: 26px;
+  border-radius: var(--radius-ctrl);
+  width: 40px;
   border: none;
   background: transparent;
   color: var(--text-2);
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: default;
   padding: 0;
-  transition: background var(--t-fast), color var(--t-fast);
 }
 .win-btn svg {
   width: 11px;
@@ -1055,7 +1151,7 @@ textarea,
   color: var(--text-1);
 }
 .win-btn.close:hover {
-  background: #d63f38;
+  background: var(--red);
   color: #fff;
 }
 
@@ -1068,19 +1164,33 @@ textarea,
 }
 
 .sidebar {
-  flex: 0 0 176px;
+  --expanded: 176px;
+  --rail: 54px;
+  position: relative;
+  isolation: isolate;
+  z-index: 2;
+  flex: 0 0 var(--expanded);
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
+  padding: 10px 1px 8px 0;
+  min-width: 0;
+}
+.sidebar.collapsed { flex-basis: var(--rail); }
+.sidebar::before {
+  content: "";
+  box-sizing: border-box;
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: -1;
+  width: var(--expanded);
   border-right: 1px solid var(--line);
-  padding: 10px 0 8px;
-  transition: flex-basis var(--t-med) var(--ease);
+  background: var(--bg-panel);
+  transition: transform var(--t-med) var(--ease);
 }
-.sidebar.collapsed {
-  flex-basis: 54px;
-}
+.sidebar.collapsed::before { transform: translateX(calc(var(--rail) - var(--expanded))); }
 
 .nav {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1091,19 +1201,18 @@ textarea,
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 33px;
+  height: 36px;
   border: none;
   background: transparent;
   color: var(--text-2);
   font-size: 12.5px;
   font-family: inherit;
-  padding: 0 10px;
-  border-radius: 6px;
-  cursor: default;
+  padding: 0 11px;
+  border-radius: var(--radius-ctrl);
   text-align: left;
-  transition: color var(--t-fast), background var(--t-fast);
 }
 .sidebar.collapsed .nav-item {
+  gap: 0;
   justify-content: center;
   padding: 0;
 }
@@ -1116,22 +1225,26 @@ textarea,
   color: var(--text-1);
   font-weight: 600;
 }
-.nav-item.active::before {
-  content: "";
+.nav-indicator {
   position: absolute;
-  left: 0;
-  top: 7px;
-  bottom: 7px;
-  width: 2.5px;
+  top: 8px;
+  left: 8px;
+  height: 20px;
+  width: 3px;
   border-radius: 2px;
   background: var(--accent);
+  pointer-events: none;
+  z-index: 1;
+  transition: transform var(--t-med) var(--ease);
 }
+.sidebar.collapsed .nav-label { position: absolute; max-width: 100%; opacity: 0; transform: translateX(-8px); pointer-events: none; }
 .nav-icon {
   width: 15px;
   height: 15px;
   flex: 0 0 auto;
 }
 .nav-label {
+  transition: opacity var(--t-med) var(--ease), transform var(--t-med) var(--ease);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1189,7 +1302,7 @@ textarea,
   display: inline-flex;
   background: var(--bg-inset);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-ctrl);
   padding: 2px;
 }
 .theme-thumb {
@@ -1215,9 +1328,7 @@ textarea,
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: default;
   padding: 0;
-  transition: color var(--t-fast);
 }
 .theme-seg button:hover,
 .theme-seg button.active {
@@ -1235,7 +1346,7 @@ textarea,
 .collapse-btn {
   width: 26px;
   height: 26px;
-  border-radius: 5px;
+  border-radius: var(--radius-ctrl);
   border: 1px solid var(--line);
   background: var(--bg-inset);
   color: var(--text-3);
@@ -1243,14 +1354,16 @@ textarea,
   align-items: center;
   justify-content: center;
   padding: 0;
-  cursor: default;
 }
 .collapse-btn:hover {
   color: var(--text-1);
   border-color: var(--line-strong);
 }
 
+.content.fixed { overflow: hidden; }
 .content {
+  position: relative;
+  overflow-x: hidden;
   flex: 1;
   min-width: 0;
   overflow-y: auto;
@@ -1274,7 +1387,6 @@ textarea,
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: default;
   padding: 0;
 }
 .to-top:hover {
@@ -1286,15 +1398,8 @@ textarea,
   height: 14px;
 }
 
-.pop-enter-active {
-  transition: opacity 0.14s ease, transform 0.14s var(--ease);
+.pop-enter-active, .pop-leave-active {
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
-.pop-leave-active {
-  transition: opacity 0.1s ease;
-}
-.pop-enter-from,
-.pop-leave-to {
-  opacity: 0;
-  transform: translateY(5px);
-}
+.pop-enter-from, .pop-leave-to { opacity: 0; transform: translateY(-4px) scale(.97); }
 </style>

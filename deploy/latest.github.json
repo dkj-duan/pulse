@@ -1,11 +1,11 @@
 {
-  "version": "0.2.2",
-  "notes": "Pulse v0.2.2：设置页移除冗余更新地址输入框，直接内置双源一键检查更新；修复 Windows PID 复用导致无关应用子树错挂并虚高内存占用的问题；沿用全端新拟人图标与低内存 WebView2 优化。",
-  "pub_date": "2026-12-27T11:15:00Z",
+  "version": "0.2.3",
+  "notes": "Pulse v0.2.3：主应用全 7 页精密排版与统一按钮控件/动效重构（12 列概览网格、两段式页头、统一 28px/24px 控件与危险确认框、侧栏滑移指示条）；全新 Windows 11 原生毛玻璃四形态悬浮窗（新增迷你双环仪表盘、3 种材质、5 套精调底色、自定义强调色/圆角/指标顺序、设置页实时预览工作室）；深度内存减重与 Windows 真实磁盘归属计数（后台常驻压至 ~48 MiB，彻底消除 WebView2 虚高磁盘 I/O）。",
+  "pub_date": "2026-12-27T14:55:00Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcG04YW13OHFMcVpIUFRvK0l5NWwrSlVKaEh5Mks5ZWtIaW8zeHJzN2tzY3dyVVZNcmR0YVZaamtlT2V0ZVJEZnE2c1UraTdoOFFsSVVBajlTek11S2dBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzY5OTcwCWZpbGU6UHVsc2VfMC4yLjJfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4yCjVxeXExbDlXengrWDI0WUhPR3pKaGxrSDkyREgwUGxZT1ZJcDhTWXh1c3BLWkxPcUdZQmY1OW9KV2xGRHV3azV5a1ZhWWhiR3JENnl5My94NDNOOUF3PT0K",
-      "url": "https://github.com/dkj-duan/pulse/releases/download/v0.2.2/Pulse_0.2.2_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcG5kbFFiWjFuNFRaL1Z6a3dQemJsT0FzTWh0c0ZtbTJpZldTMmpia0xvMCtQdTVNMENiWjRrcERGWFpDczhRUWN6UnNUd3k1ck51NXVqOWpMbTFtTlFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzgzMjMzCWZpbGU6UHVsc2VfMC4yLjNfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zClY0bWhvdjgyY1FTQ1BXc0tMeW1pcTVkT0FYeXUxRFZpcnltRVZNSzRpUVVIa243cGlIQUx5NzZvSHFUVXdnOHQvZ1lhNlhCSG0vRHEzSlR3OXprNEF3PT0K",
+      "url": "https://github.com/dkj-duan/pulse/releases/download/v0.2.3/Pulse_0.2.3_x64-setup.exe"
     }
   }
 }

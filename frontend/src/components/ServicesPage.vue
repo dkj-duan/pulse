@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { ServiceInfo } from "../types";
 import { drillToProcess } from "../store/navigation";
 import { i18n, t } from "../i18n";
+import SearchField from "./common/SearchField.vue";
+import DangerDialog from "./common/DangerDialog.vue";
 import Seg from "./Seg.vue";
 
 const services = shallowRef<ServiceInfo[]>([]);
@@ -27,6 +29,18 @@ const rows = computed(() => {
 const actions = ["start", "stop", "restart"] as const;
 type Action = typeof actions[number];
 const busy = ref(new Map<string, Action>());
+const pending = shallowRef<{ service: ServiceInfo; action: Action }>();
+function requestAction(service: ServiceInfo, action: Action) {
+  if (action === "start") void control(service, action);
+  else pending.value = { service, action };
+}
+function confirmAction() {
+  if (!pending.value) return;
+  const { service, action } = pending.value;
+  pending.value = undefined;
+  const current = services.value.find(s => s.name === service.name && s.pid === service.pid);
+  if (current) void control(current, action);
+}
 const loading = ref(false);
 const error = ref("");
 const readError = ref("");
@@ -84,19 +98,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page workbench">
     <header class="toolbar">
-      <div>
-        <h1>{{ t("svc.title") }}</h1>
-        <div class="t-sub mono">{{ summary }}</div>
-      </div>
+      <h1>{{ t("svc.title") }}</h1>
+      <span class="t-sub mono">{{ summary }}</span>
       <div class="t-right">
-        <Seg v-model="filter" :options="filters" />
-        <input v-model="query" type="search" class="search" :placeholder="t('common.search')" />
         <button class="btn" :disabled="loading" @click="poll">{{ t("common.refresh") }}</button>
       </div>
     </header>
-    <div class="page-body">
+    <div class="subbar">
+      <Seg v-model="filter" :options="filters" />
+      <SearchField v-model="query" :placeholder="t('common.search')" />
+    </div>
+    <DangerDialog v-if="pending" :title="t('svc.' + pending.action) + ' · ' + pending.service.name"
+      :confirm-label="t('svc.' + pending.action)" @cancel="pending = undefined" @confirm="confirmAction">
+      {{ pending.service.display }} · <span class="mono">PID {{ pending.service.pid }}</span>
+    </DangerDialog>
+    <div class="page-body rise">
       <div v-if="error || readError" class="err-banner" role="alert">
         {{ error || readError }}
         <button class="btn" @click="error = readError = ''">{{ t("common.close") }}</button>
@@ -120,15 +138,15 @@ onBeforeUnmount(() => {
               </span></td>
               <td>{{ t("svc.startType." + (s.startType === "未知" ? "other" : s.startType)) }}</td>
               <td>
-                <button v-if="s.pid > 0" class="btn ghost mono pid" :title="t('net.jumpProc')"
+                <button v-if="s.pid > 0" class="btn sm ghost mono pid" :title="t('net.jumpProc')"
                   @click="drillToProcess({ pid: s.pid })">{{ s.pid }}</button>
                 <span v-else class="t-sub">—</span>
               </td>
               <td>
                 <div class="actions" :aria-busy="busy.has(s.name)">
-                  <button v-for="action in actions" :key="action" class="btn"
+                  <button v-for="action in actions" :key="action" class="btn sm"
                     :class="{ danger: action === 'stop' && available(s, action) }"
-                    :disabled="!available(s, action)" @click="control(s, action)">
+                    :disabled="!available(s, action)" @click="requestAction(s, action)">
                     {{ busy.get(s.name) === action ? "…" : t("svc." + action) }}
                   </button>
                 </div>
@@ -143,20 +161,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.toolbar { flex-wrap: wrap; gap: 8px; }
-.toolbar .search { width: clamp(150px, 18vw, 245px); }
-.table-card { padding: 0; overflow-x: hidden; overflow-y: auto; }
-table { width: 100%; table-layout: fixed; border-spacing: 0; font-size: 12px; }
-th, td { padding: 9px 12px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
-th { position: sticky; top: 0; z-index: 1; background: var(--bg-inset); color: var(--text-2); font-size: 11px; font-weight: 500; }
-tbody tr:last-child td { border-bottom: none; }
-tbody tr:hover { background: var(--bg-hover); }
-.empty { padding: 36px; text-align: center; color: var(--text-3); }
-.row-move, .row-enter-active, .row-leave-active { transition: transform var(--t-med) var(--ease), opacity var(--t-fast); }
-.row-enter-from, .row-leave-to { opacity: 0; }
-.row-leave-active { position: absolute; pointer-events: none; }
-.table-card { max-height: calc(100vh - 140px); }
 .pid.btn { font-family: var(--font-mono); color: var(--accent); padding-inline: 0; }
+td:first-child { line-height: 16px; }
 .actions { display: flex; gap: 5px; }
-.actions .btn { padding-inline: 8px; justify-content: center; min-width: 46px; }
+.actions .btn { padding-inline: 8px; justify-content: center; width: 60px; }
 </style>

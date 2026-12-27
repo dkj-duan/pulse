@@ -1,7 +1,7 @@
 import { ref, shallowRef } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { Sample, StaticInfo } from "../types";
+import type { HistoryPoint, Sample, StaticInfo } from "../types";
 
 export const MAX_POINTS = 3600;
 
@@ -11,18 +11,19 @@ export const MAX_POINTS = 3600;
  * - latest 使用 shallowRef；
  * - tick 每收到新样本递增 1，图表和视图监听 tick 即可按需采样重绘。
  */
-const historyBuffer: Sample[] = [];
+const historyBuffer: HistoryPoint[] = [];
 
 export const latest = shallowRef<Sample | null>(null);
 export const staticInfo = shallowRef<StaticInfo | null>(null);
 export const live = ref(false);
+export const widgetVisible = ref(true);
 export const tick = ref(0);
 export const etwAvailable = ref(false);
 
-export function getHistorySlice(maxPoints: number): Sample[] {
-  const len = historyBuffer.length;
-  if (len <= maxPoints) return historyBuffer.slice();
-  return historyBuffer.slice(len - maxPoints);
+export function getHistorySince(cutoff: number): HistoryPoint[] {
+  let start = historyBuffer.length;
+  while (start && historyBuffer[start - 1].ts >= cutoff) start--;
+  return historyBuffer.slice(start);
 }
 
 export function getHistoryLength(): number {
@@ -45,26 +46,22 @@ export function reportUiDemand(processView?: boolean): void {
 let unlistenMetrics: UnlistenFn | null = null;
 let started = false;
 
-function slimSample(s: Sample): Sample {
+function slimSample(s: Sample): HistoryPoint {
   return {
-    ...s,
-    cpuCores: [],
-    disks: [],
-    gpus: [],
-    fans: [],
-    temps: [],
-    topProcs: [],
+    ts: s.ts, cpuTotal: s.cpuTotal, diskReadBps: s.diskReadBps, diskWriteBps: s.diskWriteBps,
+    nets: s.nets.map(({ name, rxBps, txBps }) => ({ name, rxBps, txBps })),
+    gpus: s.gpus.map(({ name, util }) => ({ name, util })),
   };
 }
+
+function onVisibility() { reportUiDemand(); }
 
 export async function initTelemetry(): Promise<void> {
   if (started) return;
   started = true;
 
   if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", () => {
-      reportUiDemand();
-    });
+    document.addEventListener("visibilitychange", onVisibility);
   }
   reportUiDemand(false);
 
@@ -94,12 +91,15 @@ export async function initTelemetry(): Promise<void> {
     .catch(() => {});
 
   try {
-    const backfill = await invoke<Sample[]>("get_history", { seconds: 3600 });
-    if (backfill.length > 0 && historyBuffer.length < backfill.length) {
-      historyBuffer.splice(0, historyBuffer.length, ...backfill);
-      if (!latest.value) {
-        latest.value = backfill[backfill.length - 1];
-      }
+    const [backfill, current] = await Promise.all([
+      invoke<HistoryPoint[]>("get_history", { seconds: 3600 }),
+      invoke<Sample | null>("get_latest"),
+    ]);
+    if (!latest.value && current) latest.value = current;
+    if (backfill.length > 0) {
+      const end = backfill[backfill.length - 1].ts;
+      const newer = historyBuffer.filter(s => s.ts > end);
+      historyBuffer.splice(0, historyBuffer.length, ...backfill, ...newer);
       live.value = true;
       tick.value++;
     }
@@ -109,6 +109,7 @@ export async function initTelemetry(): Promise<void> {
 }
 
 export function disposeTelemetry(): void {
+  document.removeEventListener("visibilitychange", onVisibility);
   if (unlistenMetrics) {
     unlistenMetrics();
     unlistenMetrics = null;

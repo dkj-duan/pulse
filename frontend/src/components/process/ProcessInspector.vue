@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { i18n, t } from "../../i18n";
 import { pushToast } from "../../store/toast";
 import type { PriorityLevel, ProcInfo, ProcessDetail, TrimMemoryResult } from "../../types";
+import DangerDialog from "../common/DangerDialog.vue";
 import Seg from "../Seg.vue";
 import { fmtBytes, fmtDurationShort, fmtSpeed, pctColor } from "../../utils";
 import Sparkline from "../common/Sparkline.vue";
@@ -251,25 +252,42 @@ function end() {
           </span>
         </div>
       </div>
-      <button class="btn ghost" :aria-label="t('common.close')" @click="emit('close')">
+      <button class="btn sm icon-only ghost" :aria-label="t('common.close')" @click="emit('close')">
         <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.7"><path d="m3 3 10 10M3 13 13 3" /></svg>
       </button>
     </header>
+    <div class="actions">
+      <button class="btn" :disabled="!detail || locked" @click="emit('pause', pid, !paused)">{{ t(paused ? 'common.resume' : 'common.pause') }}</button>
+      <button class="btn" :disabled="!detail?.path" @click="detail?.path && emit('open', detail.path)">{{ t('common.openLocation') }}</button>
+      <button class="btn danger" :disabled="!detail || locked" @click="confirmTree = false">{{ t("common.kill") }}</button>
+      <button class="btn danger" :disabled="!detail || locked" @click="confirmTree = true">{{ t("common.killTree") }}</button>
+    </div>
     <div v-if="error" class="err-banner" role="alert">{{ error }}</div>
-    <div v-else-if="!detail" class="empty">{{ t("ov.connecting") }}</div>
+    <div v-else-if="!detail" class="scroll empty loading">{{ t("ov.connecting") }}</div>
     <template v-else>
-      <div v-if="confirmTree == null" class="actions">
-        <button class="btn" :disabled="locked" @click="emit('pause', pid, !paused)">{{ t(paused ? 'common.resume' : 'common.pause') }}</button>
-        <button class="btn" :disabled="!detail.path" @click="detail.path && emit('open', detail.path)">{{ t('common.openLocation') }}</button>
-        <button class="btn danger" :disabled="locked" @click="confirmTree = false">{{ t("common.kill") }}</button>
-        <button class="btn danger" :disabled="locked" @click="confirmTree = true">{{ t("common.killTree") }}</button>
-      </div>
-      <div v-else class="confirm line">
-        <span>{{ t(confirmTree ? "common.killTree" : "common.kill") }}?</span>
-        <button class="btn" @click="confirmTree = null">{{ t("common.cancel") }}</button>
-        <button class="btn danger" :disabled="busy" @click="end">{{ t("common.killConfirm") }}</button>
-      </div>
+      <DangerDialog v-if="confirmTree != null" :title="t(confirmTree ? 'common.killTree' : 'common.kill')"
+        :confirm-label="t('common.killConfirm')" :busy="busy" @cancel="confirmTree = null" @confirm="end">
+        {{ name }} · <span class="mono">PID {{ pid }}</span>
+      </DangerDialog>
       <div :key="detail.startTimeSecs" ref="body" class="scroll" :inert="confirmTree != null">
+        <section>
+          <dl>
+            <div><dt>{{ t("proc.inspector.vmem") }}</dt><dd class="mono">{{ fmtBytes(detail.virtualMem) }}</dd></div>
+            <div><dt>{{ t("proc.inspector.runtime") }}</dt><dd class="mono">{{ fmtDurationShort(detail.runTimeSecs) }}</dd></div>
+            <div><dt>{{ t("ov.diskRead") }}</dt><dd class="mono">{{ detail.diskRead == null ? "—" : fmtSpeed(detail.diskRead) }}</dd></div>
+            <div><dt>{{ t("ov.diskWrite") }}</dt><dd class="mono">{{ detail.diskWrite == null ? "—" : fmtSpeed(detail.diskWrite) }}</dd></div>
+            <div><dt>{{ t("ov.netDown") }}</dt><dd class="mono">{{ fmtSpeed(detail.netRx) }}</dd></div>
+            <div><dt>{{ t("ov.netUp") }}</dt><dd class="mono">{{ fmtSpeed(detail.netTx) }}</dd></div>
+          </dl>
+          <div class="line parent">
+            {{ t("proc.inspector.parent") }}
+            <button v-if="detail.parentPid != null && detail.parentPid !== pid" class="btn sm ghost" @click="emit('select', detail.parentPid)">
+              <span :title="detail.parentName || ''">{{ detail.parentName }}</span>
+              <span class="mono">PID {{ detail.parentPid }} ↗</span>
+            </button>
+            <span v-else>—</span>
+          </div>
+        </section>
         <section>
           <h3>{{ t("proc.inspector.wave") }}<span class="mono">{{ cpu.length }} / 40</span></h3>
           <div class="waves">
@@ -288,63 +306,44 @@ function end() {
               <b class="mono">↗ +{{ fmtBytes(detail.memGrowthBytes) }}</b>
             </span>
             <span v-else>{{ t('proc.col.mem') }}</span>
-            <button class="btn" :disabled="locked" @click="trim">
+            <button class="btn sm subtle" :disabled="locked" @click="trim">
               <svg :key="trimCount" :class="{ trimmed: trimCount }" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
                 <path d="M1 8h14M5 2l3 3 3-3M5 14l3-3 3 3"/>
               </svg>{{ t("proc.trimMem") }}
             </button>
-          </div>
-          <dl>
-            <div><dt>{{ t("proc.inspector.vmem") }}</dt><dd class="mono">{{ fmtBytes(detail.virtualMem) }}</dd></div>
-            <div><dt>{{ t("proc.inspector.runtime") }}</dt><dd class="mono">{{ fmtDurationShort(detail.runTimeSecs) }}</dd></div>
-            <div><dt>{{ t("ov.diskRead") }}</dt><dd class="mono">{{ fmtSpeed(detail.diskRead) }}</dd></div>
-            <div><dt>{{ t("ov.diskWrite") }}</dt><dd class="mono">{{ fmtSpeed(detail.diskWrite) }}</dd></div>
-            <div><dt>{{ t("ov.netDown") }}</dt><dd class="mono">{{ fmtSpeed(detail.netRx) }}</dd></div>
-            <div><dt>{{ t("ov.netUp") }}</dt><dd class="mono">{{ fmtSpeed(detail.netTx) }}</dd></div>
-          </dl>
-          <div class="line parent">
-            {{ t("proc.inspector.parent") }}
-            <button v-if="detail.parentPid != null && detail.parentPid !== pid" class="btn ghost" @click="emit('select', detail.parentPid)">
-              <span :title="detail.parentName || ''">{{ detail.parentName }}</span>
-              <span class="mono">PID {{ detail.parentPid }} ↗</span>
-            </button>
-            <span v-else>—</span>
           </div>
         </section>
         <section class="controls">
           <h3>{{ t("proc.priority") }}<span>{{ t('proc.priority.' + (detail.priority || 'normal')) }}</span></h3>
           <Seg class="priority" :model-value="detail.priority || 'normal'" :options="priorityOptions"
             :inert="locked" :aria-label="t('proc.priority')" @update:model-value="changePriority" />
-          <div v-if="confirmRealtime" class="warning" role="alert">
+          <DangerDialog v-if="confirmRealtime" :title="t('proc.priority.realtime')" :confirm-label="t('common.confirm')"
+            :busy="locked" @cancel="confirmRealtime = false" @confirm="setPriority('realtime')">
             {{ i18n.locale === 'en' ? 'Realtime priority can make Windows unresponsive. Continue?' : '实时优先级可能导致系统失去响应，确认继续？' }}
-            <div class="line">
-              <button class="btn" @click="confirmRealtime = false">{{ t("common.cancel") }}</button>
-              <button class="btn danger" :disabled="locked" @click="setPriority('realtime')">{{ t("common.confirm") }}</button>
-            </div>
-          </div>
+          </DangerDialog>
           <template v-if="systemMask && processMask">
             <h3 class="affinity">{{ t("proc.affinity") }}
               <span class="mono" :title="'0x' + mask.toString(16)">{{ selectedCount }} / {{ cores.length }}</span>
             </h3>
             <div class="line presets">
-              <button class="btn" :disabled="locked" @click="editMask(systemMask)">{{ t("proc.affinityAll") }}</button>
-              <button class="btn" :disabled="locked || cores.length < 2" @click="editMask(halfMask)">{{ t("proc.affinityFirst") }}</button>
-              <button class="btn" :disabled="locked || cores.length < 2" @click="editMask(systemMask ^ halfMask)">{{ t("proc.affinitySecond") }}</button>
+              <button class="btn sm" :disabled="locked" @click="editMask(systemMask)">{{ t("proc.affinityAll") }}</button>
+              <button class="btn sm" :disabled="locked || cores.length < 2" @click="editMask(halfMask)">{{ t("proc.affinityFirst") }}</button>
+              <button class="btn sm" :disabled="locked || cores.length < 2" @click="editMask(systemMask ^ halfMask)">{{ t("proc.affinitySecond") }}</button>
             </div>
             <div class="cores mono">
-              <button v-for="core in cores" :key="core.id" :aria-label="'CPU ' + core.id"
+              <button v-for="core in cores" :key="core.id" class="btn sm mono" :class="{ 'is-active': !!(mask & core.bit) }" :aria-label="'CPU ' + core.id"
                 :disabled="locked || mask === core.bit" :aria-pressed="!!(mask & core.bit)"
                 @click="editMask(mask ^ core.bit)">{{ core.id }}</button>
             </div>
             <div v-if="mask !== processMask" class="line apply">
-              <button class="btn ghost" :disabled="locked" @click="draft = null">{{ t("common.reset") }}</button>
+              <button class="btn sm ghost" :disabled="locked" @click="draft = null">{{ t("common.reset") }}</button>
               <button class="btn primary" :disabled="locked" @click="applyAffinity">{{ t("proc.affinityApply") }}</button>
             </div>
           </template>
         </section>
         <section>
           <h3>{{ t("proc.inspector.cmd") }}
-            <button class="btn ghost" :disabled="!command" @click="copy">{{ t(copied ? 'common.copied' : 'common.copy') }}</button>
+            <button class="btn sm ghost" :disabled="!command" @click="copy">{{ t(copied ? 'common.copied' : 'common.copy') }}</button>
           </h3>
           <div v-if="copyError" class="err-banner" role="alert">{{ copyError }}</div>
           <pre class="mono selectable">{{ command || '—' }}</pre>
@@ -376,7 +375,7 @@ function end() {
 <style scoped>
 .inspector {
   flex: none;
-  width: clamp(354px, 29vw, 390px);
+  width: clamp(356px, 31vw, 410px);
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -384,7 +383,7 @@ function end() {
   font-size: 11.5px;
 }
 header, .line, h3 { display: flex; gap: 7px; align-items: center; justify-content: space-between; }
-header { padding: 14px 14px 10px; gap: 10px; }
+header { min-height: 85px; padding: 14px 14px 10px; gap: 10px; }
 img, .placeholder { width: 34px; height: 34px; flex: none; }
 .placeholder { display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); border-radius: 8px; font-size: 16px; }
 .title { min-width: 0; flex: 1; }
@@ -394,20 +393,27 @@ img, .placeholder { width: 34px; height: 34px; flex: none; }
 h2, .parent button span:first-child, th, td { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 h2 { margin: 0 0 4px; font-size: 14px; font-weight: 600; }
 .actions, .waves, dl { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 6px; }
-.actions, .confirm { padding: 0 14px 12px; }
+.actions { padding: 0 14px 12px; }
 .actions .btn { justify-content: center; }
-.confirm { color: var(--red); }
-.confirm span { margin-right: auto; }
-.scroll { overflow: hidden auto; min-height: 0; }
-section { padding: 12px 14px; border-top: 1px solid var(--line); }
-h3 { margin: 0 0 9px; font-size: 12px; font-weight: 600; }
+.scroll {
+  flex: 1;
+  overflow: hidden auto;
+  min-height: 0;
+  padding: 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-inset);
+  scrollbar-gutter: stable;
+}
+section { padding: 12px; border-radius: var(--radius-card); border: 1px solid var(--line); background: var(--bg-panel); }
+section + section { margin-top: 10px; }
+h3 { margin: 0 0 9px; font-size: var(--title-card); font-weight: 600; }
 h3 span, dt, .line { color: var(--text-2); font-weight: 400; }
 .waves > div { background: var(--bg-inset); padding: 8px 6px 5px; border-radius: 6px; }
 .waves .line { font-size: 10.5px; margin-bottom: 6px; gap: 3px; white-space: nowrap; }
 .waves b { color: var(--text-1); }
 .waves svg { width: 100%; }
 .growth { margin-top: 8px; }
-.growth.rising, .growth.leaking, .warning {
+.growth.rising, .growth.leaking {
   padding: 6px 8px;
   border-radius: 6px;
   color: var(--orange);
@@ -419,41 +425,25 @@ h3 span, dt, .line { color: var(--text-2); font-weight: 400; }
 .growth b { white-space: nowrap; }
 .priority { width: 100%; }
 .priority[inert] { opacity: .6; }
-.priority :deep(button) { flex: auto; padding: 5px 2px; font-size: 11px; }
+.priority :deep(button) { flex: auto; padding: 0 2px; font-size: 11px; }
 .priority :deep(.seg-thumb) { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .priority :deep(button.active) { color: var(--accent); }
-.warning, .warning .line, .apply { margin-top: 8px; }
-.warning .line, .apply { justify-content: flex-end; }
+.apply { margin-top: 8px; }
+.apply { justify-content: flex-end; }
 .affinity { margin-top: 14px; }
 .presets .btn { flex: 1; justify-content: center; }
 .cores { display: grid; grid-template-columns: repeat(8,minmax(0,1fr)); gap: 4px; margin-top: 8px; }
-.cores button {
-  height: 23px;
-  font: inherit;
-  font-size: 11px;
-  padding: 0;
-  border: 1px solid var(--line);
-  background: var(--bg-inset);
-  color: var(--text-2);
-  border-radius: 4px;
-  transition: background var(--t-med), color var(--t-fast), border-color var(--t-fast), transform var(--t-fast) var(--ease);
-}
-.cores button[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
-}
-.cores button:hover:not(:disabled) { border-color: var(--accent); }
-.cores button:active:not(:disabled) { transform: scale(.9); }
+.cores .btn { font-size: 11px; padding: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  header, .scroll, .apply, .warning { animation: slide-in var(--t-med) var(--ease); }
+  header, .scroll, .apply { animation: slide-in var(--t-med) var(--ease); }
   .trimmed { animation: compact var(--t-slow) var(--ease); }
 }
 @keyframes slide-in { from { opacity: 0; transform: translateX(8px); } }
-@keyframes compact { 35% { transform: scaleY(.36); color: var(--green); } 65% { transform: scaleY(1.12); } }
-dl { margin: 14px 0 8px; gap: 10px 16px; }
-dl div { display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
-dd { margin: 0; }
+@keyframes compact { 35% { transform: scaleY(.36); } 65% { transform: scaleY(1.12); } }
+dl { margin: 0 0 10px; gap: 10px 14px; }
+dl div { display: grid; gap: 3px; font-size: 11px; }
+dd { margin: 0; font-size: 13px; font-weight: 600; }
+.parent { padding-top: 8px; border-top: 1px solid var(--line); }
 .parent button { max-width: 76%; color: var(--accent); padding: 3px; }
 pre, p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; color: var(--text-2); font-size: 11px; line-height: 1.5; }
 pre { background: var(--bg-inset); padding: 8px; border-radius: 5px; max-height: 110px; overflow: hidden auto; }
@@ -466,4 +456,6 @@ th:first-child { width: 15%; }
 th:last-child { width: 25%; }
 .err-banner { margin: 8px; overflow-wrap: anywhere; }
 .empty { text-align: center; color: var(--text-2); padding: 18px; }
+.loading { animation: delay-message var(--t-med) var(--ease); }
+@keyframes delay-message { 0%, 75% { opacity: 0; } }
 </style>

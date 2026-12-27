@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::Ordering;
+use std::collections::{BTreeSet, HashMap};
 use sysinfo::{Pid, System};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -41,7 +41,7 @@ pub struct StaticInfo {
     pub is_admin: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcInfo {
     #[serde(default)]
@@ -57,9 +57,9 @@ pub struct ProcInfo {
     pub mem: u64,
     pub path: Option<String>,
     /// 磁盘读速率（字节/秒，距上次刷新的增量）
-    pub disk_read: u64,
+    pub disk_read: Option<u64>,
     /// 磁盘写速率（字节/秒）
-    pub disk_write: u64,
+    pub disk_write: Option<u64>,
     /// 是否拥有可见的顶层窗口（用于区分「应用」）
     pub has_window: bool,
     /// 应用显示名(窗口标题 > exe 文件描述 > 进程名)
@@ -107,8 +107,8 @@ pub struct ProcessDetail {
     cpu: f32,
     mem: u64,
     virtual_mem: u64,
-    disk_read: u64,
-    disk_write: u64,
+    disk_read: Option<u64>,
+    disk_write: Option<u64>,
     net_rx: u64,
     net_tx: u64,
     status: &'static str,
@@ -135,6 +135,13 @@ pub fn apply_profile(app: AppHandle, profile: String) -> Result<AppSettings, Str
 #[tauri::command]
 pub fn set_ui_demand(state: State<'_, AppState>, main_visible: bool, process_view: bool) {
     state.ui_demand.set(main_visible, process_view);
+    if !process_view {
+        state
+            .process_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
 }
 #[tauri::command]
 pub fn get_spike_snapshots(
@@ -167,7 +174,7 @@ pub fn get_latest(state: State<'_, AppState>) -> Option<Sample> {
 }
 
 #[tauri::command]
-pub fn get_history(state: State<'_, AppState>, seconds: u32) -> Vec<Sample> {
+pub fn get_history(state: State<'_, AppState>, seconds: u32) -> Vec<crate::sampler::HistoryPoint> {
     let hist = state
         .history
         .lock()
@@ -214,9 +221,6 @@ impl AppState {
         };
         map.lock().unwrap_or_else(|p| p.into_inner())
     }
-    fn process_interval(&self) -> f64 {
-        self.process_elapsed_us.load(Ordering::Relaxed) as f64 / 1_000_000.
-    }
 }
 
 #[tauri::command]
@@ -228,6 +232,158 @@ pub async fn get_processes(
     tauri::async_runtime::spawn_blocking(move || processes(&app.state::<AppState>(), sort_by, desc))
         .await
         .map_err(|e| e.to_string())
+}
+
+// 只保留进程页上次应答。首次请求、失序、丢帧、窗口重建均可通过版本号自动全量恢复。
+#[derive(Default)]
+pub struct ProcessCache {
+    revision: u32,
+    rows: HashMap<u32, ProcInfo>,
+}
+
+#[derive(Serialize)]
+pub struct ProcessDelta {
+    revision: u32,
+    reset: bool,
+    removed: Vec<u32>,
+    rows: Vec<ProcInfo>,
+    metrics: Vec<ProcessMetrics>,
+}
+
+// 顺序对应 ProcessPage.vue 的 ProcessMetrics。只有读数变化时不重发路径、厂商、标题。
+#[derive(Serialize)]
+struct ProcessMetrics(
+    u32,
+    f32,
+    u64,
+    Option<u64>,
+    Option<u64>,
+    u64,
+    u64,
+    &'static str,
+    i64,
+);
+
+impl ProcessCache {
+    pub fn clear(&mut self) {
+        self.rows = HashMap::new();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn update(&mut self, since: Option<u32>, list: Vec<ProcInfo>) -> ProcessDelta {
+        let reset = since != Some(self.revision) || self.revision == 0;
+        self.revision = self.revision.wrapping_add(1);
+        let mut delta = ProcessDelta {
+            revision: self.revision,
+            reset,
+            removed: Vec::new(),
+            rows: Vec::new(),
+            metrics: Vec::new(),
+        };
+        let mut next = HashMap::with_capacity(list.len());
+        for row in list {
+            match self.rows.remove(&row.pid) {
+                Some(old) if !reset && old == row => (),
+                Some(old)
+                    if !reset
+                        && old.name == row.name
+                        && old.path == row.path
+                        && old.parent_pid == row.parent_pid
+                        && old.display == row.display
+                        && old.has_window == row.has_window
+                        && old.company == row.company
+                        && old.status == row.status =>
+                {
+                    delta.metrics.push(ProcessMetrics(
+                        row.pid,
+                        row.cpu,
+                        row.mem,
+                        row.disk_read,
+                        row.disk_write,
+                        row.net_rx,
+                        row.net_tx,
+                        row.mem_trend,
+                        row.mem_growth_bytes,
+                    ));
+                }
+                _ => delta.rows.push(row.clone()),
+            }
+            next.insert(row.pid, row);
+        }
+        if !reset {
+            delta.removed.extend(self.rows.keys());
+        }
+        self.rows = next;
+        delta
+    }
+}
+
+#[tauri::command]
+pub async fn get_process_delta(app: AppHandle, since: Option<u32>) -> Result<ProcessDelta, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let list = processes(&state, "unsorted".into(), Some(false));
+        let mut cache = state
+            .process_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.update(since, list)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+// 网络连接页仅需有连接的进程身份，不触发内存趋势、全进程排序或速率传输。
+#[derive(Serialize)]
+pub struct ProcessOwner {
+    pid: u32,
+    name: String,
+    path: Option<String>,
+    display: Option<String>,
+}
+
+#[tauri::command]
+pub fn get_process_owners(state: State<'_, AppState>, pids: Vec<u32>) -> Vec<ProcessOwner> {
+    let windows = crate::winlist::app_windows();
+    let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+    let mut owners: Vec<_> = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let p = sys.process(Pid::from_u32(pid))?;
+            Some(ProcessOwner {
+                pid,
+                name: p.name().to_string_lossy().into_owned(),
+                path: p.exe().map(|path| path.to_string_lossy().into_owned()),
+                display: windows.titles.get(&pid).cloned(),
+            })
+        })
+        .collect();
+    drop(sys);
+    for owner in &mut owners {
+        if owner.display.is_none() && windows.pids.contains(&owner.pid) {
+            owner.display = owner
+                .path
+                .as_deref()
+                .and_then(crate::verinfo::file_description);
+        }
+    }
+    owners
+}
+
+#[tauri::command]
+pub fn get_process_ports() -> Vec<(u32, BTreeSet<u16>)> {
+    let mut by_pid = HashMap::<u32, BTreeSet<u16>>::new();
+    for c in crate::netstat::get_connections() {
+        for addr in [c.local, c.remote] {
+            if let Some((_, port)) = addr.rsplit_once(':')
+                && let Ok(n) = port.parse::<u16>()
+                && n != 0
+            {
+                by_pid.entry(c.pid).or_default().insert(n);
+            }
+        }
+    }
+    by_pid.into_iter().collect()
 }
 
 /// 校验父进程 PID 未被操作系统复用（父进程启动时间不能晚于子进程）
@@ -247,7 +403,6 @@ fn valid_parent_pid(sys: &System, p: &sysinfo::Process) -> Option<u32> {
 }
 
 pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<ProcInfo> {
-    let pws = crate::ntutil::private_working_sets();
     let windows = crate::winlist::app_windows();
     let rates = state.network_rates().clone();
     let suspended = state
@@ -257,7 +412,10 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
         .clone();
     let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
     let ncpu = sys.cpus().len().max(1) as f32;
-    let dt = state.process_interval();
+    let stats = state
+        .process_stats
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let history = state
         .proc_mem_history
         .lock()
@@ -267,7 +425,8 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
         .values()
         .map(|p| {
             let pid = p.pid().as_u32();
-            let io = p.disk_usage();
+            let stat = stats.get(&pid);
+            let disk = stat.and_then(|s| s.disk);
             let (net_rx, net_tx) = rates.get(&pid).copied().unwrap_or_default();
             let (mem_trend, mem_growth_bytes) = history
                 .get(&pid)
@@ -281,10 +440,10 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
                 parent_pid: valid_parent_pid(&sys, p),
                 name: p.name().to_string_lossy().into_owned(),
                 cpu: (p.cpu_usage() / ncpu).clamp(0., 100.),
-                mem: pws.get(&pid).copied().unwrap_or_else(|| p.memory()),
+                mem: stat.map_or_else(|| p.memory(), |s| s.mem),
                 path: p.exe().map(|path| path.to_string_lossy().into_owned()),
-                disk_read: crate::sampler::rate(io.read_bytes, dt),
-                disk_write: crate::sampler::rate(io.written_bytes, dt),
+                disk_read: disk.map(|v| v.0),
+                disk_write: disk.map(|v| v.1),
                 has_window: windows.pids.contains(&pid),
                 display: windows.titles.get(&pid).cloned(),
                 net_rx,
@@ -294,6 +453,7 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
         })
         .collect();
     drop(history);
+    drop(stats);
     drop(sys);
     for row in &mut list {
         if let Some(path) = row.path.as_deref() {
@@ -305,10 +465,15 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
         }
     }
     match sort_by.as_str() {
+        "unsorted" => return list,
         "mem" => list.sort_by_key(|p| p.mem),
         "name" => list.sort_by_cached_key(|p| p.name.to_lowercase()),
         "pid" => list.sort_by_key(|p| p.pid),
-        "disk" => list.sort_by_key(|p| p.disk_read.saturating_add(p.disk_write)),
+        "disk" => list.sort_by_key(|p| {
+            p.disk_read
+                .unwrap_or_default()
+                .saturating_add(p.disk_write.unwrap_or_default())
+        }),
         "net" => list.sort_by_key(|p| p.net_rx.saturating_add(p.net_tx)),
         _ => list.sort_by(|a, b| a.cpu.total_cmp(&b.cpu)),
     }
@@ -347,13 +512,22 @@ fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
         sys.refresh_cpu_list(sysinfo::CpuRefreshKind::new());
     }
     if sys.process(id).is_none() {
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), false);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[id]),
+            false,
+            crate::sampler::process_refresh(),
+        );
     }
     let p = sys
         .process(id)
         .ok_or_else(|| format!("进程 {pid} 不存在或已退出"))?;
-    let io = p.disk_usage();
-    let dt = state.process_interval();
+    let stat = state
+        .process_stats
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&pid)
+        .copied();
+    let disk = stat.and_then(|s| s.disk);
     let status = process_status(p, suspended);
     let mut detail = ProcessDetail {
         priority,
@@ -384,10 +558,10 @@ fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
         start_time_secs: p.start_time(),
         run_time_secs: p.run_time(),
         cpu: (p.cpu_usage() / sys.cpus().len().max(1) as f32).clamp(0., 100.),
-        mem: p.memory(),
+        mem: stat.map_or_else(|| p.memory(), |s| s.mem),
         virtual_mem: p.virtual_memory(),
-        disk_read: crate::sampler::rate(io.read_bytes, dt),
-        disk_write: crate::sampler::rate(io.written_bytes, dt),
+        disk_read: disk.map(|v| v.0),
+        disk_write: disk.map(|v| v.1),
         net_rx,
         net_tx,
         status,
@@ -422,10 +596,6 @@ fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
             }
         }
     }
-    detail.mem = crate::ntutil::private_working_sets()
-        .get(&pid)
-        .copied()
-        .unwrap_or(detail.mem);
     if let Some(path) = detail.path.as_deref() {
         let meta = crate::verinfo::metadata(path);
         detail.description = meta.description;
@@ -746,11 +916,7 @@ pub fn set_widget_visible(app: AppHandle, visible: bool) -> Result<(), String> {
     let win = app
         .get_webview_window("widget")
         .ok_or_else(|| "悬浮窗未创建".to_string())?;
-    if visible {
-        win.show().map_err(|e| e.to_string())?;
-    } else {
-        win.hide().map_err(|e| e.to_string())?;
-    }
+    crate::set_window_visible(&win, visible).map_err(|e| e.to_string())?;
     let _ = tauri::Emitter::emit(&app, "widget-visibility", visible);
     Ok(())
 }
@@ -871,6 +1037,46 @@ pub fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(db);
 
     Ok(new_dir.to_string_lossy().into_owned())
+}
+
+#[test]
+fn process_delta_resync_and_removal() {
+    let mut cache = ProcessCache::default();
+    let mut row = ProcInfo {
+        pid: 123,
+        name: "test.exe".into(),
+        parent_pid: None,
+        path: None,
+        company: None,
+        cpu: 0.,
+        mem: 123,
+        disk_read: None,
+        disk_write: None,
+        net_rx: 0,
+        net_tx: 0,
+        has_window: false,
+        display: None,
+        status: "running",
+        mem_trend: "stable",
+        mem_growth_bytes: 0,
+    };
+    let first = cache.update(None, vec![row.clone()]);
+    assert!(first.reset && first.rows.len() == 1);
+    let idle = cache.update(Some(first.revision), vec![row.clone()]);
+    assert!(!idle.reset && idle.rows.is_empty() && idle.metrics.is_empty());
+    row.disk_read = Some(4096);
+    let changed = cache.update(Some(idle.revision), vec![row.clone()]);
+    assert!(changed.rows.is_empty());
+    assert_eq!(changed.metrics[0].3, Some(4096));
+    row.path = Some("path".into());
+    let moved = cache.update(Some(changed.revision), vec![row.clone()]);
+    assert_eq!(moved.rows.len(), 1);
+    let lost = cache.update(Some(changed.revision), vec![row.clone()]);
+    assert!(lost.reset && lost.rows.len() == 1);
+    let removed = cache.update(Some(lost.revision), vec![]);
+    assert_eq!(removed.removed, [123]);
+    cache.clear();
+    assert!(cache.update(Some(removed.revision), vec![row]).reset);
 }
 
 #[test]
