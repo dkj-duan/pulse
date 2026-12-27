@@ -93,10 +93,11 @@ git push origin master --tags
 git push github master --tags
 
 # 2. 使用 GitHub CLI 创建 Release 并上传安装包、签名与 latest.json
+Copy-Item deploy\latest.github.json $env:TEMP\latest.json
 gh release create v0.2.0 `
   backend\target\release\bundle\nsis\Pulse_0.2.0_x64-setup.exe `
   backend\target\release\bundle\nsis\Pulse_0.2.0_x64-setup.exe.sig `
-  deploy\latest.github.json#latest.json `
+  $env:TEMP\latest.json `
   --repo dkj-duan/pulse --title "Pulse v0.2.0" --notes-file deploy\release-notes.md
 
 # 3. 使用 Gitee CLI 创建 Release（并通过 Gitee V5 API 上传附件）
