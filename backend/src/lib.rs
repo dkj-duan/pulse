@@ -99,7 +99,7 @@ impl AppState {
             suspended_pids: Mutex::new(HashSet::new()),
             sampler_thread: OnceLock::new(),
             process_elapsed_us: AtomicU32::new(1_000_000),
-            sys: Mutex::new(System::new_all()),
+            sys: Mutex::new(System::new()),
             latest: Mutex::new(None),
             history: Mutex::new(VecDeque::with_capacity(sampler::HISTORY_CAP + 1)),
             alert_config: Mutex::new(AlertConfig::default()),
@@ -190,6 +190,7 @@ fn hide_main(app: &tauri::AppHandle) {
                     && matches!(win.is_visible(), Ok(false))
                 {
                     let _ = win.destroy();
+                    let _ = crate::ntutil::trim_process_memory(std::process::id());
                 }
             });
         });
@@ -246,7 +247,34 @@ pub fn resolve_data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
     base
 }
 
+#[cfg(windows)]
+fn configure_webview2_memory() {
+    // 必须在任何线程及 WebView2 创建前设置；
+    // 合并单渲染进程 + 禁用独立 GPU 进程（避免加载 NVIDIA/D3D11 驱动常驻 130MB+ 内存且不唤醒独显）
+    // + 关闭 Edge 扩展/同步/后台网络，大幅压缩桌面常驻内存。
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        let args = concat!(
+            "--disable-gpu ",
+            "--renderer-process-limit=1 ",
+            "--disable-extensions ",
+            "--disable-sync ",
+            "--disable-background-networking ",
+            "--disable-component-update ",
+            "--disable-default-apps ",
+            "--disable-features=Translate,msEdgeAccountConsistency,OptimizationHints,InterestFeedContentSuggestions,MediaRouter ",
+            "--js-flags=--max-old-space-size=64"
+        );
+        // SAFETY: 此时为 main 线程入口最前端，尚未派生任何工作线程
+        unsafe {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+        }
+    }
+}
+
 pub fn run() {
+    #[cfg(windows)]
+    configure_webview2_memory();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,

@@ -807,8 +807,16 @@ fn run(app: tauri::AppHandle) {
         };
         *state.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(sample.clone());
         {
+            // 历史曲线仅需标量、主 GPU 和网卡速率，剥离大数组避免 3600 点占用过多内存
+            let mut compact = sample.clone();
+            compact.cpu_cores.clear();
+            compact.disks.clear();
+            compact.gpus.clear();
+            compact.fans.clear();
+            compact.temps.clear();
+            compact.top_procs.clear();
             let mut hist = state.history.lock().unwrap_or_else(|p| p.into_inner());
-            hist.push_back(sample.clone());
+            hist.push_back(compact);
             if hist.len() > HISTORY_CAP {
                 hist.pop_front();
             }

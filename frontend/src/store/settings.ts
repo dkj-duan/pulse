@@ -83,14 +83,14 @@ export const DEFAULT_ALERT_CONFIG: AlertConfig = {
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  version: 2,
+  version: 3,
   themeMode: "auto",
   locale: "zh",
   sampleIntervalMs: 1000,
   activeProfile: "default",
   selectedGpuIndex: 0,
-  trayDynamicIcon: true,
-  idleDestroyMainSecs: 60,
+  trayDynamicIcon: false,
+  idleDestroyMainSecs: 30,
   autoProfile: { ...DEFAULT_AUTO_PROFILE },
   updateEndpoint: "https://gitee.com/duan_kangjia/pulse/raw/master/deploy/latest.json",
   overview: {

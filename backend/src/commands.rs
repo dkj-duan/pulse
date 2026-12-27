@@ -326,7 +326,13 @@ fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
         .unwrap_or_else(|p| p.into_inner())
         .contains(&pid);
     let (net_rx, net_tx) = state.network_rates().get(&pid).copied().unwrap_or_default();
-    let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+    let mut sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+    if sys.cpus().is_empty() {
+        sys.refresh_cpu_list(sysinfo::CpuRefreshKind::new());
+    }
+    if sys.process(id).is_none() {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[id]), false);
+    }
     let p = sys
         .process(id)
         .ok_or_else(|| format!("进程 {pid} 不存在或已退出"))?;
@@ -532,10 +538,13 @@ pub fn open_file_location(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_system_static(state: State<'_, AppState>) -> StaticInfo {
-    let sys = state
+    let mut sys = state
         .sys
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if sys.cpus().is_empty() {
+        sys.refresh_cpu_list(sysinfo::CpuRefreshKind::new());
+    }
     let cpus = sys.cpus();
     StaticInfo {
         host_name: System::host_name().unwrap_or_else(|| "未知".into()),

@@ -45,6 +45,18 @@ export function reportUiDemand(processView?: boolean): void {
 let unlistenMetrics: UnlistenFn | null = null;
 let started = false;
 
+function slimSample(s: Sample): Sample {
+  return {
+    ...s,
+    cpuCores: [],
+    disks: [],
+    gpus: [],
+    fans: [],
+    temps: [],
+    topProcs: [],
+  };
+}
+
 export async function initTelemetry(): Promise<void> {
   if (started) return;
   started = true;
@@ -60,7 +72,7 @@ export async function initTelemetry(): Promise<void> {
     if (typeof document !== "undefined" && document.hidden) return;
     const s = event.payload;
     latest.value = s;
-    historyBuffer.push(s);
+    historyBuffer.push(slimSample(s));
     if (historyBuffer.length > MAX_POINTS) {
       historyBuffer.splice(0, historyBuffer.length - MAX_POINTS);
     }

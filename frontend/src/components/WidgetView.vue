@@ -13,6 +13,7 @@ import { t } from "../i18n";
 import { fmtBytes, fmtDurationShort, fmtSpeedCompact, pctColor } from "../utils";
 import Sparkline from "./common/Sparkline.vue";
 import WidgetFrame from "./widget/WidgetFrame.vue";
+import mascotLogo from "../assets/pulse-logo.png";
 
 const cfg = computed(() => settingsState.data.widget);
 const activeProfile = computed(() => settingsState.data.activeProfile);
@@ -344,7 +345,7 @@ onBeforeUnmount(() => {
          :style="{ zoom: scale, width: size.width / scale + 'px', height: size.height / scale + 'px' }">
       <template v-if="cfg.mode === 'bar'">
         <button class="bar-mode" :title="t('set.widgetMode.card')" @dblclick.stop @click="setMode('card')">
-          <svg viewBox="0 0 20 20"><path d="M1 10h4l3-7 4 14 3-7h4" /></svg>
+          <img :src="mascotLogo" alt="Pulse" class="mascot-ico" draggable="false" />
         </button>
         <span v-for="metric in barMetrics" :key="metric.key"
               :class="metric.key === 'net' ? 'transfer' : 'readout'"
@@ -361,7 +362,7 @@ onBeforeUnmount(() => {
 
       <template v-else>
         <header v-if="cfg.mode === 'card'">
-          <svg class="pulse" viewBox="0 0 20 20"><path d="M1 10h4l3-7 4 14 3-7h4" /></svg>
+          <img :src="mascotLogo" alt="Pulse" class="mascot-ico" draggable="false" />
           <strong>Pulse</strong>
           <i class="status" :class="status" :title="status === 'hot' ? 'GPU ' + cells.temp.value
             : status === 'busy' ? 'CPU ' + cells.cpu.value : t(tick ? 'ov.live' : 'ov.connecting')" />
@@ -508,6 +509,7 @@ strong { font-size: 13px; letter-spacing: 0.15px; }
   stroke-width: 1.8;
 }
 .pulse, .bar-mode svg { width: 18px; height: 18px; color: var(--accent); }
+.mascot-ico { width: 18px; height: 18px; object-fit: contain; display: block; flex: 0 0 auto; }
 .status {
   width: 5px;
   height: 5px;

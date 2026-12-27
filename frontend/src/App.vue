@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import mascotLogo from "./assets/pulse-logo.png";
 import OverviewPage from "./components/OverviewPage.vue";
 import ProcessPage from "./components/ProcessPage.vue";
 import ServicesPage from "./components/ServicesPage.vue";
@@ -166,17 +167,7 @@ onBeforeUnmount(() => {
     <header class="titlebar" v-drag-region>
       <div class="tb-left">
         <span class="tb-mark">
-          <svg viewBox="0 0 24 24">
-            <path
-              d="M1 13 H6.5 L8.5 9.5 L10.5 13 H12.5 L14.5 4.5 L17 19 L18.8 12.5 L20.6 13"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <circle cx="20.6" cy="13" r="2" class="mark-dot" />
-          </svg>
+          <img :src="mascotLogo" alt="Pulse" class="tb-logo-img" draggable="false" />
         </span>
         <span class="tb-brand">PULSE</span>
         <span class="tb-sep"></span>
@@ -516,8 +507,7 @@ textarea,
   align-items: center;
   gap: 12px;
   padding: 10px 18px;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
 .toolbar h1 {
@@ -845,23 +835,18 @@ textarea,
   min-width: 0;
 }
 .tb-mark {
-  width: 20px;
-  height: 20px;
-  border-radius: 5px;
-  border: 1px solid var(--line-strong);
-  background: var(--bg-inset);
-  color: var(--accent);
+  width: 22px;
+  height: 22px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
 }
-.tb-mark svg {
-  width: 13px;
-  height: 13px;
-}
-.mark-dot {
-  fill: var(--green);
+.tb-logo-img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  display: block;
 }
 .tb-brand {
   font-size: 11px;

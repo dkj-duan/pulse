@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use base64::Engine as _;
 
-/// 缓存上限：超过后整体清空（图标总量有限，基本不会触发）
-const CACHE_CAP: usize = 3000;
+/// 缓存上限：覆盖常见可见应用进程，避免长期驻留过多 Base64 PNG
+const CACHE_CAP: usize = 256;
 
 static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 

@@ -106,6 +106,11 @@ unsafe fn collect(family: u32, v6: bool, out: &mut Vec<TcpConn>) {
         }
     }
 }
+/// 未开启 EStats 采集时部分系统可能返回未初始化高位垃圾值，超过 1 PB 视为无效
+const MAX_SANE_TOTAL_BYTES: u64 = 1u64 << 50;
+/// 单连接单周期合理速率上限（10 GB/s），用于过滤连接复用/计数器异常跳变
+const MAX_SANE_CONN_BPS: u64 = 10 * 1024 * 1024 * 1024;
+
 /// 逐连接读取累计收发字节(DataBytesIn / DataBytesOut)
 fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
     let mut rod: TCP_ESTATS_DATA_ROD_v0 = unsafe { std::mem::zeroed() };
@@ -164,7 +169,7 @@ fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
             ) == NO_ERROR
         }
     };
-    if ok {
+    if ok && rod.DataBytesIn <= MAX_SANE_TOTAL_BYTES && rod.DataBytesOut <= MAX_SANE_TOTAL_BYTES {
         Some((rod.DataBytesIn, rod.DataBytesOut))
     } else {
         None
@@ -192,11 +197,16 @@ pub fn tick(state: &crate::AppState, dt_secs: f64) {
         let (pin, pout) = prev.get(k).copied().unwrap_or((*input, *output));
         let din = input.saturating_sub(pin);
         let dout = output.saturating_sub(pout);
+        let rx_rate = crate::sampler::rate(din, dt_secs);
+        let tx_rate = crate::sampler::rate(dout, dt_secs);
+        if rx_rate > MAX_SANE_CONN_BPS || tx_rate > MAX_SANE_CONN_BPS {
+            continue;
+        }
         let e = bps
             .entry(*pids.get(k).unwrap_or(&0))
             .or_insert((0u64, 0u64));
-        e.0 = e.0.saturating_add(crate::sampler::rate(din, dt_secs));
-        e.1 = e.1.saturating_add(crate::sampler::rate(dout, dt_secs));
+        e.0 = e.0.saturating_add(rx_rate);
+        e.1 = e.1.saturating_add(tx_rate);
     }
     *prev = totals;
 }

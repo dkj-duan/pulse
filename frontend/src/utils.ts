@@ -20,7 +20,7 @@ export function fmtSpeed(bps: number): string {
 }
 
 export function fmtSpeedCompact(bps: number): string {
-  if (!Number.isFinite(bps) || bps <= 0) return "0B/s";
+  if (!Number.isFinite(bps) || bps <= 0 || bps > 1e14) return "0B/s";
   const units = ["B/s", "K/s", "M/s", "G/s"];
   let v = bps;
   let i = 0;

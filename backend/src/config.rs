@@ -95,14 +95,14 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
             theme_mode: "auto".into(),
             locale: "zh".into(),
             sample_interval_ms: 1000,
             active_profile: "default".into(),
             selected_gpu_index: 0,
-            tray_dynamic_icon: true,
-            idle_destroy_main_secs: 60,
+            tray_dynamic_icon: false,
+            idle_destroy_main_secs: 30,
             auto_profile: AutoProfileConfig::default(),
             update_endpoint: DEFAULT_UPDATE_ENDPOINT.into(),
             overview: OverviewLayout::default(),
@@ -155,7 +155,11 @@ impl AppSettings {
         if self.idle_destroy_main_secs != 0 {
             self.idle_destroy_main_secs = self.idle_destroy_main_secs.clamp(15, 600);
         }
-        self.version = 2;
+        if self.version < 3 {
+            // v3 起托盘默认使用新拟人化项目图标（可随时在设置中开启双柱动态仪表）
+            self.tray_dynamic_icon = false;
+        }
+        self.version = 3;
         if self.update_endpoint.trim().is_empty()
             || self.update_endpoint.contains("pulse-update.example.com")
         {
@@ -293,12 +297,12 @@ mod tests {
             serde_json::from_str(r#"{"widget":{"mode":"pill"},"autoProfile":{"enabled":false}}"#)
                 .unwrap();
         assert!(
-            s.tray_dynamic_icon
+            !s.tray_dynamic_icon
                 && s.auto_profile.fullscreen_to_gaming
                 && s.auto_profile.battery_to_saver
         );
         assert!(!s.auto_profile.enabled);
-        assert_eq!(s.idle_destroy_main_secs, 60);
+        assert_eq!(s.idle_destroy_main_secs, 30);
         assert_eq!(s.widget.bar_items, ["cpu", "mem", "gpu", "net"]);
         s.patch(serde_json::json!({"widget":{"barItems":["temp","disk"]},"selectedGpuIndex":2,"idleDestroyMainSecs":1})).unwrap();
         s.apply_profile("gaming").unwrap();
