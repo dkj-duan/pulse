@@ -230,6 +230,22 @@ pub async fn get_processes(
         .map_err(|e| e.to_string())
 }
 
+/// 校验父进程 PID 未被操作系统复用（父进程启动时间不能晚于子进程）
+fn valid_parent_pid(sys: &System, p: &sysinfo::Process) -> Option<u32> {
+    let ppid = p.parent()?;
+    if ppid == p.pid() {
+        return None;
+    }
+    if let Some(parent) = sys.process(ppid) {
+        let p_start = parent.start_time();
+        let c_start = p.start_time();
+        if p_start > 0 && c_start > 0 && p_start > c_start {
+            return None;
+        }
+    }
+    Some(ppid.as_u32())
+}
+
 pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<ProcInfo> {
     let pws = crate::ntutil::private_working_sets();
     let windows = crate::winlist::app_windows();
@@ -262,7 +278,7 @@ pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<P
                 mem_trend,
                 mem_growth_bytes,
                 pid,
-                parent_pid: p.parent().map(|x| x.as_u32()),
+                parent_pid: valid_parent_pid(&sys, p),
                 name: p.name().to_string_lossy().into_owned(),
                 cpu: (p.cpu_usage() / ncpu).clamp(0., 100.),
                 mem: pws.get(&pid).copied().unwrap_or_else(|| p.memory()),
@@ -351,10 +367,9 @@ fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
         mem_trend,
         mem_growth_bytes,
         pid,
-        parent_pid: p.parent().map(|x| x.as_u32()),
-        parent_name: p
-            .parent()
-            .and_then(|x| sys.process(x))
+        parent_pid: valid_parent_pid(&sys, p),
+        parent_name: valid_parent_pid(&sys, p)
+            .and_then(|x| sys.process(Pid::from_u32(x)))
             .map(|q| q.name().to_string_lossy().into_owned()),
         name: p.name().to_string_lossy().into_owned(),
         path: p.exe().map(|path| path.to_string_lossy().into_owned()),
