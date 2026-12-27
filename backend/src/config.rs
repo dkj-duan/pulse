@@ -6,6 +6,10 @@ use std::{fs, path::Path, sync::atomic::Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 const FILE: &str = "pulse-settings.json";
+pub const DEFAULT_UPDATE_ENDPOINT: &str =
+    "https://gitee.com/duan_kangjia/pulse/raw/master/deploy/latest.json";
+pub const FALLBACK_UPDATE_ENDPOINT: &str =
+    "https://github.com/dkj-duan/pulse/releases/latest/download/latest.json";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -100,7 +104,7 @@ impl Default for AppSettings {
             tray_dynamic_icon: true,
             idle_destroy_main_secs: 60,
             auto_profile: AutoProfileConfig::default(),
-            update_endpoint: String::new(),
+            update_endpoint: DEFAULT_UPDATE_ENDPOINT.into(),
             overview: OverviewLayout::default(),
             widget: WidgetConfig::default(),
             alert: AlertConfig::default(),
@@ -152,6 +156,11 @@ impl AppSettings {
             self.idle_destroy_main_secs = self.idle_destroy_main_secs.clamp(15, 600);
         }
         self.version = 2;
+        if self.update_endpoint.trim().is_empty()
+            || self.update_endpoint.contains("pulse-update.example.com")
+        {
+            self.update_endpoint = DEFAULT_UPDATE_ENDPOINT.into();
+        }
         self.sample_interval_ms = self.sample_interval_ms.clamp(250, 10000);
         self.widget.opacity = self.widget.opacity.clamp(0.35, 1.0);
         self.widget.font_scale = self.widget.font_scale.clamp(0.85, 1.2);

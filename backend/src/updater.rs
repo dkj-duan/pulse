@@ -24,13 +24,25 @@ pub async fn check_updates(
     app: AppHandle,
     endpoint: String,
 ) -> Result<Option<UpdateMeta>, String> {
-    let url = endpoint
-        .trim()
-        .parse::<Url>()
-        .map_err(|e| format!("更新源地址无效:{e}"))?;
+    let raw = endpoint.trim();
+    let mut urls: Vec<Url> = Vec::new();
+    if raw.is_empty() || raw == crate::config::DEFAULT_UPDATE_ENDPOINT {
+        urls.push(
+            crate::config::DEFAULT_UPDATE_ENDPOINT
+                .parse::<Url>()
+                .map_err(|e| format!("默认更新源无效:{e}"))?,
+        );
+        urls.push(
+            crate::config::FALLBACK_UPDATE_ENDPOINT
+                .parse::<Url>()
+                .map_err(|e| format!("备用更新源无效:{e}"))?,
+        );
+    } else {
+        urls.push(raw.parse::<Url>().map_err(|e| format!("更新源地址无效:{e}"))?);
+    }
     let updater = app
         .updater_builder()
-        .endpoints(vec![url])
+        .endpoints(urls)
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;

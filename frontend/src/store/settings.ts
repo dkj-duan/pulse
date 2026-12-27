@@ -92,7 +92,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   trayDynamicIcon: true,
   idleDestroyMainSecs: 60,
   autoProfile: { ...DEFAULT_AUTO_PROFILE },
-  updateEndpoint: "",
+  updateEndpoint: "https://gitee.com/duan_kangjia/pulse/raw/master/deploy/latest.json",
   overview: {
     hiddenCards: [],
     compactCores: false,

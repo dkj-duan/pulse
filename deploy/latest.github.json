@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0",
+  "notes": "Pulse v0.2.0：全面重构 Precision Telemetry 双主题界面、自研 Canvas2D 示波器、原创拟人化图标、PDH 分物理盘与多显卡采集、HWiNFO 传感器桥接、自动情景感知、动态托盘仪表、Process Inspector（优先级/64核亲和/工作集整理/数字签名）、异常尖峰归因、HTML/MD 诊断报告与三形态悬浮窗。",
+  "pub_date": "2026-12-27T10:30:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcGtRaW9NeFdKZWpISjJLcVI5MVJLQmlpZkxXbUw1RGdBU0hXNG0xRHRMMWZPVnBrYXd6ZS9vSkZpMmRiOGZFL1kyQktheTNVM0w2Q1VPZGtPTmwwY3c4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzY3Mzk4CWZpbGU6UHVsc2VfMC4yLjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4wCnhUZ0JvbWtvOENOQmJVZEh4WmRISFNFVXhVMWxsV2xxVllwNVN4VnhHdGZ3QzFHYTNuWStaVXRTYUM2cTJTc0lodzArRFA4cEwzVVVXRklrTHdQckFnPT0K",
+      "url": "https://github.com/dkj-duan/pulse/releases/download/v0.2.0/Pulse_0.2.0_x64-setup.exe"
+    }
+  }
+}

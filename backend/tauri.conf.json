@@ -51,9 +51,10 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkzOENBNERBRUYyRTZCRTEKUldUaGF5N3YycVNNazRnU09ISVI5QklyRWlHenVuN2RHRzhBU3RnOE92dHAvT3NFdGdTMjljTC8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2OERFRTE2N0M2RTAzNDMKUldSREEyNThGdTZOcGdVTGdLNVNCdStUV0lsaWgzVCtFT2R3L2NoQjZ6Tm9lbXFGK29TT3NRUEwK",
       "endpoints": [
-        "https://pulse-update.example.com/latest.json"
+        "https://gitee.com/duan_kangjia/pulse/raw/master/deploy/latest.json",
+        "https://github.com/dkj-duan/pulse/releases/latest/download/latest.json"
       ]
     }
   }
