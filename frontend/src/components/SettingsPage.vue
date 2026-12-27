@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -235,7 +235,6 @@ async function exportReport() {
   }
 }
 
-const endpoint = ref(cfg.value.updateEndpoint);
 const update = ref<UpdateMeta | null>(null);
 const checking = ref(false);
 const current = ref(false);
@@ -243,28 +242,14 @@ const installing = ref(false);
 const downloaded = ref(0);
 const total = ref(0);
 const progress = computed(() => total.value ? Math.min(100, Math.floor(downloaded.value / total.value * 100)) : 0);
-watch(() => cfg.value.updateEndpoint, value => { endpoint.value = value; });
-watch(endpoint, () => {
-  update.value = null;
-  current.value = false;
-});
-function saveEndpoint() {
-  endpoint.value = endpoint.value.trim();
-  if (endpoint.value === cfg.value.updateEndpoint) return;
-  return save({ updateEndpoint: endpoint.value });
-}
 async function checkUpdates() {
-  if (!endpoint.value.trim() || installing.value || checking.value) return;
+  if (installing.value || checking.value) return;
   checking.value = true;
   current.value = false;
   update.value = null;
   try {
     await writes;
-    const url = endpoint.value.trim();
-    if (url !== cfg.value.updateEndpoint) await saveEndpoint();
-    if (url !== cfg.value.updateEndpoint) return;
-    const meta = await invoke<UpdateMeta | null>("check_updates", { endpoint: url });
-    if (endpoint.value !== url) return;
+    const meta = await invoke<UpdateMeta | null>("check_updates", { endpoint: "" });
     update.value = meta;
     current.value = !meta;
   } catch (e) {
@@ -536,13 +521,16 @@ onBeforeUnmount(() => {
         <div v-for="[key, label] in shortcuts" :key="key" class="row">
           {{ t(label) }} <kbd class="kbd mono">{{ key }}</kbd>
         </div>
-        <form class="row" @submit.prevent="checkUpdates">
-          <label for="endpoint">{{ t("set.updateEndpoint") }}</label>
-          <input id="endpoint" v-model="endpoint" class="search mono" type="url" placeholder="https://…/latest.json"
-            :disabled="checking || installing" @change="saveEndpoint" />
-          <button class="btn" :disabled="!endpoint.trim() || checking || installing">{{ checking ? "…" : t("set.checkUpdate") }}</button>
-        </form>
-        <div v-if="current" class="badge green" role="status">{{ t("set.upToDate") }}</div>
+        <div class="row">
+          <div>
+            {{ zh ? "应用更新" : "Software Updates" }}
+            <small>{{ zh ? "内置 Gitee / GitHub 双源自动校验签名更新" : "Built-in Gitee / GitHub signed update channels" }}</small>
+          </div>
+          <span v-if="current" class="badge green" role="status">{{ t("set.upToDate") }}</span>
+          <button class="btn" :disabled="checking || installing" @click="checkUpdates">
+            {{ checking ? "…" : t("set.checkUpdate") }}
+          </button>
+        </div>
         <div v-if="update" class="update">
           <div class="row">
             <strong class="mono">v{{ update.currentVersion }} → v{{ update.version }}</strong>
@@ -565,7 +553,7 @@ onBeforeUnmount(() => {
 nav { display: flex; flex-wrap: wrap; margin-left: auto; gap: 2px; }
 nav .btn { font-size: 11px; padding: 4px 7px; }
 .err-banner { margin: 0; width: 100%; overflow-wrap: anywhere; }
-.page-body { display: grid; gap: 12px; max-width: 1250px; margin: auto; }
+.page-body { display: grid; gap: 12px; max-width: 1250px; margin: auto; padding-bottom: 56px; }
 section { scroll-margin-top: 86px; font-size: 12.5px; }
 h2 { margin: 0 0 6px; display: flex; gap: 9px; align-items: center; font-weight: 600; font-size: 14px; }
 small { display: block; font-size: 11px; color: var(--text-2); margin-top: 5px; line-height: 1.45; }
@@ -615,7 +603,6 @@ output { width: 4ch; text-align: right; }
 .thresholds input { width: 84px; padding: 4px 5px; background: var(--bg-panel); }
 .path { overflow-wrap: anywhere; min-width: 0; }
 .kbd { font-size: 11.5px; padding: 3px 8px; color: var(--text-2); }
-#endpoint { min-width: 0; flex: 1; max-width: 500px; margin-left: auto; }
 .update p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bar-fill { background: var(--accent); }
 .unknown { animation: loading calc(var(--t-slow) * 3) var(--ease) infinite alternate; }
