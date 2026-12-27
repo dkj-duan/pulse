@@ -1,257 +1,366 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
-import type { NetSample, Sample, StaticInfo } from "../types";
-import { store } from "../store";
-import { makeLineOption } from "../charts";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { AnimatePresence, motion } from "motion-v";
+import { i18n, t } from "../i18n";
+import {
+  drillToProcess, getHistorySlice, goPage, latest, live, MAX_POINTS,
+  pushToast, settingsState, staticInfo, tick, updateSettings,
+} from "../store";
 import { palette } from "../theme";
-import { fmtBytes, fmtMhz, fmtSpeed, fmtUptime, pctColor } from "../utils";
-import { t } from "../i18n";
-import LineChart from "./LineChart.vue";
+import type { NetSample, OverviewLayout, Sample } from "../types";
+import { fmtBytes, fmtMhz, fmtSpeed, fmtSpeedCompact, fmtUptime, pctColor } from "../utils";
 import Seg from "./Seg.vue";
+import TelemetryChart, { type ChartSeries } from "./charts/TelemetryChart.vue";
+import Sparkline from "./common/Sparkline.vue";
 
-const RANGES = [
-  { points: 60, label: "60 秒" },
-  { points: 600, label: "10 分钟" },
-  { points: 3600, label: "1 小时" },
-];
-const rangeOptions = computed(() =>
-  RANGES.map((r) => ({ value: r.points, label: t(`ov.range.${r.points}`) }))
-);
-const range = ref<number>(60);
+const ranges = computed(() => [60, 600, 3600].map(value => ({ value, label: t(`ov.range.${value}`) })));
+const range = ref(60);
+const cards = ["gpu", "topProcs", "net", "disk", "temps", "sysinfo"] as const;
+const layout = computed(() => settingsState.data.overview);
+const visible = (key: typeof cards[number]) => !layout.value.hiddenCards.includes(key);
+const popup = ref<HTMLElement>();
+const customizing = ref(false);
+const saving = ref(false);
+const error = ref("");
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-const staticInfo = ref<StaticInfo | null>(null);
-onMounted(async () => {
-  try {
-    staticInfo.value = await invoke<StaticInfo>("get_system_static");
-  } catch {
-    staticInfo.value = null;
+async function customize(key: typeof cards[number] | "compactCores", checked: boolean) {
+  const hidden = new Set(layout.value.hiddenCards);
+  let patch: Partial<OverviewLayout>;
+  if (key === "compactCores") patch = { compactCores: checked };
+  else {
+    if (checked) hidden.delete(key);
+    else hidden.add(key);
+    patch = { hiddenCards: [...hidden] };
   }
-});
-
-const win = computed<Sample[]>(() => store.history.slice(-range.value));
-
-function line(points: Sample[], pick: (s: Sample) => number): [number, number][] {
-  return points.map((s) => [s.ts, Math.round(pick(s) * 10) / 10]);
+  saving.value = true;
+  error.value = "";
+  try {
+    await updateSettings({ overview: patch });
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    saving.value = false;
+  }
 }
-
-const cpu = computed(() => store.latest?.cpuTotal ?? 0);
-const cores = computed(() => store.latest?.cpuCores ?? []);
-
-const cpuOption = computed(() =>
-  makeLineOption(
-    [{ name: "CPU", color: palette.value.blue, area: true, data: line(win.value, (s) => s.cpuTotal) }],
-    { yMax: 100, fmt: (v) => `${v.toFixed(0)}%` }
-  )
-);
-
-const memPct = computed(() => {
-  const s = store.latest;
-  if (!s || s.memTotal === 0) return 0;
-  return (s.memUsed / s.memTotal) * 100;
-});
-
-const swapText = computed(() => {
-  const s = store.latest;
-  if (!s || s.swapTotal === 0) return "未启用";
-  return `${fmtBytes(s.swapUsed)} / ${fmtBytes(s.swapTotal)}`;
-});
-
-const gpu = computed(() => store.latest?.gpu ?? null);
-const gpuUtilOption = computed(() => {
-  if (!gpu.value) return makeLineOption([], { yMax: 100 });
-  return makeLineOption(
-    [{ name: "GPU", color: palette.value.teal, area: true, data: line(win.value, (s) => s.gpu?.util ?? 0) }],
-    { yMax: 100, small: true, fmt: (v) => `${v.toFixed(0)}%` }
-  );
-});
-const gpuMemPct = computed(() => {
-  const g = gpu.value;
-  if (!g || g.memTotal === 0) return 0;
-  return (g.memUsed / g.memTotal) * 100;
-});
-
-const nets = computed<NetSample[]>(() => store.latest?.nets ?? []);
-const mainNet = computed<NetSample | null>(() => {
-  const list = nets.value.filter((n) => n.totalRx + n.totalTx > 0);
-  if (list.length === 0) return nets.value[0] ?? null;
-  return list.reduce((a, b) => (a.rxBps + a.txBps >= b.rxBps + b.txBps ? a : b));
-});
-const netOption = computed(() => {
-  const name = mainNet.value?.name ?? "";
-  return makeLineOption(
-    [
-      { name: "下载", color: palette.value.green, data: line(win.value, (s) => s.nets.find((n) => n.name === name)?.rxBps ?? 0) },
-      { name: "上传", color: palette.value.blue, data: line(win.value, (s) => s.nets.find((n) => n.name === name)?.txBps ?? 0) },
-    ],
-    { fmt: fmtSpeed }
-  );
-});
-
-const diskOption = computed(() =>
-  makeLineOption(
-    [
-      { name: "读取", color: palette.value.orange, data: line(win.value, (s) => s.diskReadBps) },
-      { name: "写入", color: palette.value.pink, dashed: true, data: line(win.value, (s) => s.diskWriteBps) },
-    ],
-    { fmt: fmtSpeed }
-  )
-);
-
-const disks = computed(() => store.latest?.disks ?? []);
-function diskUsedPct(total: number, free: number): number {
-  if (total <= 0) return 0;
-  return ((total - free) / total) * 100;
+function outside(event: Event) {
+  if (!popup.value?.contains(event.target as Node)) customizing.value = false;
 }
+onMounted(() => document.addEventListener("pointerdown", outside));
+onBeforeUnmount(() => document.removeEventListener("pointerdown", outside));
 
-const temps = computed(() => store.latest?.temps ?? []);
+// 采样间隔可变，历史回填也可能已抽稀，时间范围须以时间戳计算。
+const samples = computed(() => {
+  void tick.value;
+  const cutoff = (latest.value?.ts ?? 0) - range.value * 1000;
+  return getHistorySlice(MAX_POINTS).filter(s => s.ts >= cutoff);
+});
+const points = (read: (s: Sample) => number): [number, number][] =>
+  samples.value.map(s => [s.ts, read(s)]);
+const percent = (value: number) => `${Math.round(value)}%`;
+const ratio = (value: number, total: number) => total > 0 ? 100 * value / total : 0;
+const fill = (pct: number) => ({ width: percent(Math.min(100, Math.max(0, pct))), background: pctColor(pct) });
+const cpuSeries = computed<ChartSeries[]>(() => [
+  { name: "CPU", color: palette.value.blue, data: points(s => s.cpuTotal), area: true },
+]);
+const pulse = computed(() => samples.value.slice(-48).map(s => s.cpuTotal));
+const memory = computed(() => latest.value ? ratio(latest.value.memUsed, latest.value.memTotal) : 0);
+const gpus = computed(() => latest.value?.gpus ?? []);
+const gpuIndex = computed(() => gpus.value[settingsState.data.selectedGpuIndex] ? settingsState.data.selectedGpuIndex : 0);
+const gpu = computed(() => gpus.value[gpuIndex.value] ?? latest.value?.gpu);
+const switchingGpu = ref(false);
+async function switchGpu(index: number) {
+  const device = gpus.value[index];
+  if (!device || switchingGpu.value) return;
+  switchingGpu.value = true;
+  try {
+    await updateSettings({ selectedGpuIndex: index });
+    pushToast(t("ov.gpuSwitch"), { kind: "success", detail: device.name });
+  } catch (e) {
+    pushToast(t("ov.gpuSwitch"), { kind: "error", detail: String(e) });
+  } finally {
+    switchingGpu.value = false;
+  }
+}
+// 切换时回看同一显卡的历史，避免把上一次选中的设备拼进曲线。
+const gpuSeries = computed<ChartSeries[]>(() => {
+  const data: [number, number][] = [];
+  const index = gpuIndex.value, name = gpu.value?.name;
+  for (const s of samples.value) {
+    const device = s.gpus?.[index] ?? s.gpu;
+    if (device && device.name === name) data.push([s.ts, device.util]);
+  }
+  return [{ name: "GPU", color: palette.value.teal, area: true, data }];
+});
+const diskSeries = computed<ChartSeries[]>(() => [
+  { name: t("ov.diskRead"), color: palette.value.orange, data: points(s => s.diskReadBps), area: true },
+  { name: t("ov.diskWrite"), color: palette.value.pink, data: points(s => s.diskWriteBps), dashed: true },
+]);
+const physical = computed(() => latest.value?.diskSource === "pdh");
+const volumes = computed(() => latest.value?.disks.map(d => ({
+  ...d, used: ratio(d.total - d.free, d.total),
+})) ?? []);
+
+const adapter = ref("");
+const nets = computed(() => latest.value?.nets ?? []);
+watch(nets, list => {
+  if (!list.some(n => n.name === adapter.value)) adapter.value = "";
+});
+const active = computed(() => nets.value.reduce<NetSample | null>((best, n) => {
+  const speed = n.rxBps + n.txBps;
+  if (!speed && !n.totalRx && !n.totalTx) return best;
+  return !best || speed > best.rxBps + best.txBps ? n : best;
+}, null));
+
+function traffic(list: NetSample[], name = "") {
+  let rx = 0, tx = 0, received = 0, sent = 0;
+  for (const n of list) {
+    if (name && name !== n.name) continue;
+    rx += n.rxBps;
+    tx += n.txBps;
+    received += n.totalRx;
+    sent += n.totalTx;
+  }
+  return { rx, tx, received, sent };
+}
+const allNet = computed(() => traffic(nets.value));
+const selectedNet = computed(() => traffic(nets.value, adapter.value));
+const netSeries = computed<ChartSeries[]>(() => {
+  const down: [number, number][] = [], up: [number, number][] = [];
+  for (const s of samples.value) {
+    const { rx, tx } = traffic(s.nets, adapter.value);
+    down.push([s.ts, rx]);
+    up.push([s.ts, tx]);
+  }
+  return [
+    { name: t("ov.netDown"), color: palette.value.green, data: down, area: true },
+    { name: t("ov.netUp"), color: palette.value.blue, data: up },
+  ];
+});
+const fans = computed(() => latest.value?.fans ?? []);
+const fanDuration = (rpm: number) => Math.min(3, Math.max(.35, 2400 / Math.max(300, rpm))) + "s";
+const sensorHint = computed(() => !latest.value?.temps.length && !fans.value.length && !latest.value?.battery);
+const host = computed(() => visible("sysinfo") && staticInfo.value);
 </script>
 
 <template>
   <div class="page rise">
     <header class="toolbar">
       <h1>{{ t("ov.title") }}</h1>
-      <span class="t-sub">
-        {{ staticInfo ? `${staticInfo.cpuBrand} · ${staticInfo.logicalCores} ${t("ov.threads")}` : t("ov.title") }}
-      </span>
+      <span v-if="staticInfo" class="t-sub" :title="staticInfo.cpuBrand">{{ staticInfo.cpuBrand }}</span>
+      <span v-if="staticInfo" class="t-sub mono count">{{ staticInfo.physicalCores }} {{ t("ov.cores", { n: staticInfo.logicalCores }) }}</span>
       <div class="t-right">
-        <span class="live" :class="{ on: store.live }">
-          <i class="dot"></i>{{ store.live ? t("ov.live") : t("ov.connecting") }}
-        </span>
-        <Seg v-model="range" :options="rangeOptions" />
+        <span class="live" :class="{ on: live }"><i />{{ t(live ? "ov.live" : "ov.connecting") }}</span>
+        <Seg v-model="range" class="mono" :options="ranges" />
+        <div ref="popup" class="popup" @keydown.esc="customizing = false">
+          <button class="btn" :aria-expanded="customizing" @click="customizing = !customizing">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+              <rect x="1.5" y="2" width="13" height="12" rx="2" /><path d="M7 2v12m0-7h7" />
+            </svg>
+            {{ t("ov.customize") }}
+          </button>
+          <AnimatePresence>
+            <motion.div v-if="customizing" key="layout" class="choices"
+              :initial="{ opacity: 0, scale: .95, y: -5 }" :animate="{ opacity: 1, scale: 1, y: 0 }"
+              :exit="{ opacity: 0, scale: .98, y: -3 }"
+              :transition="reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 470, damping: 32 }">
+              <label v-for="key in cards" :key="key">
+                <input type="checkbox" :disabled="saving" :checked="visible(key)"
+                  @change="customize(key, ($event.target as HTMLInputElement).checked)" />
+                {{ t('ov.card.' + key) }}
+              </label>
+              <label>
+                <input type="checkbox" :disabled="saving" :checked="layout.compactCores"
+                  @change="customize('compactCores', ($event.target as HTMLInputElement).checked)" />
+                {{ t("ov.compactCores") }}
+              </label>
+            </motion.div>
+          </AnimatePresence>
+        </div>
       </div>
     </header>
-
     <div class="page-body">
-      <div class="grid">
-        <!-- CPU -->
-        <section class="card s8">
-          <div class="p-head">
-            <h3>CPU</h3>
-            <span class="chip mono">{{ fmtMhz(store.latest?.cpuFreqMhz ?? 0) }}</span>
-            <span class="p-val mono" :style="{ color: pctColor(cpu) }">{{ cpu.toFixed(1) }}%</span>
+      <div v-if="error" class="err-banner" role="alert">{{ error }}<button class="btn" @click="error = ''">{{ t('common.close') }}</button></div>
+      <div v-if="!latest" class="card empty">{{ t("ov.connecting") }}</div>
+      <div v-else class="bento rise">
+        <div class="card metrics">
+          <div class="kpi">
+            <div class="line">CPU <span class="mono">{{ fmtMhz(latest.cpuFreqMhz) }}</span></div>
+            <div class="line">
+              <strong class="mono" :style="{ color: pctColor(latest.cpuTotal) }">{{ latest.cpuTotal.toFixed(1) }}%</strong>
+              <Sparkline class="pulse" :values="pulse" :width="90" :height="27" />
+            </div>
+            <div class="bar-track"><div class="bar-fill" :style="fill(latest.cpuTotal)" /></div>
           </div>
-          <LineChart :option="cpuOption" height="128px" />
-          <div class="core-grid">
-            <div
-              v-for="(u, i) in cores"
-              :key="i"
-              class="core-cell"
-              :title="`核心 ${i} · ${u.toFixed(0)}%`"
-            >
-              <div class="core-bar">
-                <div class="core-fill" :style="{ height: `${Math.min(100, u)}%`, background: pctColor(u) }"></div>
-              </div>
-              <span class="core-label mono">{{ i }}</span>
+          <div class="kpi">
+            <div class="line">{{ t("ov.mem") }} <span class="mono">{{ fmtBytes(latest.memUsed) }} / {{ fmtBytes(latest.memTotal) }}</span></div>
+            <div class="line">
+              <strong class="mono" :style="{ color: pctColor(memory) }">{{ memory.toFixed(1) }}%</strong>
+              <span v-if="latest.swapTotal" class="commit">{{ t("ov.commit") }}<br><span class="mono">{{ fmtBytes(latest.swapUsed) }} / {{ fmtBytes(latest.swapTotal) }}</span></span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" :style="fill(memory)" /></div>
+          </div>
+          <button class="kpi" @click="goPage('netstat')">
+            <span class="line">{{ t("ov.net") }} ↗ <span class="clip" :title="active?.name">{{ active?.name || t("ov.noAdapter") }}</span></span>
+            <strong class="mono rate"><span class="down">↓</span> {{ fmtSpeed(allNet.rx) }}</strong>
+            <span class="mono"><span class="up">↑</span> {{ fmtSpeed(allNet.tx) }}</span>
+          </button>
+          <button class="kpi" @click="drillToProcess({ sortBy: 'disk' })">
+            <span class="line">{{ t("ov.disk") }} ↗
+              <span class="badge mono" :title="t('ov.diskActive')" v-if="physical">PDH · {{ percent(latest.diskActivePct) }}</span>
+              <span v-else class="badge">{{ t("ov.diskProc") }}</span>
+            </span>
+            <strong class="mono rate"><span class="read">R</span> {{ fmtSpeed(latest.diskReadBps) }}</strong>
+            <span class="mono"><span :style="{ color: palette.pink }">W</span> {{ fmtSpeed(latest.diskWriteBps) }}</span>
+          </button>
+        </div>
+
+        <section class="card wide">
+          <h2>CPU <span class="t-sub">{{ t("ov.cpuBrand") }}</span><b class="mono">{{ latest.cpuTotal.toFixed(1) }}%</b></h2>
+          <TelemetryChart :series="cpuSeries" :revision="tick" :y-max="100" :height="150" :fmt="percent" />
+          <div class="cores mono" :class="{ compact: layout.compactCores }">
+            <div v-for="(value, index) in latest.cpuCores" :key="index" :title="`CPU ${index} · ${value.toFixed(1)}%`">
+              <div v-if="!layout.compactCores" class="line"><span>{{ index }}</span>{{ percent(value) }}</div>
+              <div class="bar-track"><div class="bar-fill" :style="fill(value)" /></div>
             </div>
           </div>
         </section>
 
-        <!-- 内存 -->
-        <section class="card s4">
-          <div class="p-head">
-            <h3>{{ t("ov.mem") }}</h3>
-            <span class="p-val mono" :style="{ color: pctColor(memPct) }">{{ memPct.toFixed(1) }}%</span>
-          </div>
-          <div class="mem-bar">
-            <div class="mem-bar-fill" :style="{ width: `${memPct}%`, background: pctColor(memPct) }"></div>
-          </div>
-          <div class="facts">
-            <div class="fact"><span>{{ t("ov.memUsed") }}</span><b class="mono">{{ fmtBytes(store.latest?.memUsed ?? 0) }}</b></div>
-            <div class="fact"><span>{{ t("ov.memTotal") }}</span><b class="mono">{{ fmtBytes(store.latest?.memTotal ?? 0) }}</b></div>
-            <div class="fact"><span>{{ t("ov.commit") }}</span><b class="mono">{{ swapText }}</b></div>
-          </div>
-        </section>
-
-        <!-- GPU -->
-        <section class="card s4">
-          <div class="p-head">
-            <h3>{{ t("ov.gpu") }}</h3>
-            <span v-if="gpu" class="p-val mono" :style="{ color: pctColor(gpu.util) }">{{ gpu.util }}%</span>
-          </div>
+        <section v-if="visible('gpu')" class="card graphics">
+          <h2>GPU <span v-if="gpu" class="badge mono">{{ gpu.source.toUpperCase() }}</span>
+            <label v-if="gpus.length > 1" class="gpu-picker mono" :title="t('ov.gpuSwitch')">
+              #{{ gpuIndex }} ▾
+              <select :value="gpuIndex" :aria-label="t('ov.gpuSwitch')" :disabled="switchingGpu"
+                @change="switchGpu(Number(($event.target as HTMLSelectElement).value))">
+                <option v-for="(device, idx) in gpus" :key="idx" :value="idx">#{{ idx }} · {{ device.name }}</option>
+              </select>
+            </label>
+            <b v-if="gpu" class="mono">{{ gpu.util.toFixed(1) }}%</b>
+          </h2>
           <template v-if="gpu">
-            <p class="p-sub" :title="gpu.name">{{ gpu.name }}</p>
-            <LineChart :option="gpuUtilOption" height="64px" />
-            <div class="vram">
-              <div class="vram-track">
-                <div class="vram-fill" :style="{ width: `${gpuMemPct}%`, background: palette.teal }"></div>
-              </div>
-              <span class="vram-text mono">{{ fmtBytes(gpu.memUsed) }} / {{ fmtBytes(gpu.memTotal) }}</span>
+            <div :key="gpuIndex" class="clip device" :title="gpu.name">{{ gpu.name }}</div>
+            <TelemetryChart :series="gpuSeries" :revision="tick" :y-max="100" :height="127" :fmt="percent" />
+            <div v-if="gpu.memTotal > 0" class="volume">
+              <div class="line">{{ t("ov.vram") }}<span class="mono">{{ fmtBytes(gpu.memUsed) }} / {{ fmtBytes(gpu.memTotal) }}</span></div>
+              <div class="bar-track"><div class="bar-fill" :style="fill(ratio(gpu.memUsed, gpu.memTotal))" /></div>
             </div>
-            <div class="facts cols">
-              <div class="fact"><span>{{ t("ov.temp") }}</span><b class="mono" :style="{ color: pctColor(gpu.temp) }">{{ gpu.temp }}°C</b></div>
-              <div class="fact"><span>{{ t("ov.power") }}</span><b class="mono">{{ gpu.powerWatts.toFixed(1) }} W</b></div>
+            <div v-if="gpu.temp || gpu.powerWatts || gpu.fanPct != null" class="thermal">
+              <span v-if="gpu.temp">{{ t("ov.temp") }} <b class="mono">{{ gpu.temp }}°C</b></span>
+              <span v-if="gpu.powerWatts">{{ t("ov.power") }} <b class="mono">{{ gpu.powerWatts.toFixed(1) }} W</b></span>
+              <span v-if="gpu.fanPct != null">{{ t("ov.fan") }} <b class="mono">{{ percent(gpu.fanPct) }}</b></span>
             </div>
           </template>
-          <div v-else class="empty-hint">
-            {{ t("ov.gpuMissing") }}<br />
-            <small>{{ t("ov.gpuMissingHint") }}</small>
+          <div v-else class="empty">
+            <svg viewBox="0 0 40 32" width="40" fill="none" stroke="currentColor" stroke-width="1.7">
+              <rect x="4" y="4" width="33" height="21" rx="3"/><circle cx="16" cy="14" r="6"/><path d="M25 11h8m-8 6h8M11 28h16"/>
+            </svg>
+            {{ i18n.locale === 'en' ? 'GPU telemetry unavailable' : '暂未获取到显卡数据' }}
           </div>
         </section>
 
-        <!-- 网络 -->
-        <section class="card s4">
-          <div class="p-head">
-            <h3>{{ t("ov.net") }}</h3>
-            <span class="p-val mono">
-              <em class="c-green">{{ t("ov.netDown") }} {{ fmtSpeed(mainNet?.rxBps ?? 0) }}</em>
-              <em class="c-blue">{{ t("ov.netUp") }} {{ fmtSpeed(mainNet?.txBps ?? 0) }}</em>
-            </span>
+        <section v-if="visible('topProcs')" class="card wide hotspots">
+          <h2>{{ t("ov.topProcs") }}<button class="btn ghost" @click="goPage('process')">{{ t("ov.viewAllProcs") }} →</button></h2>
+          <div class="hotspots-body">
+            <table>
+              <thead>
+                <tr><th>{{ t("proc.col.name") }}</th><th>CPU</th><th>{{ t("ov.mem") }}</th><th>{{ t("ov.disk") }}</th><th>{{ t("ov.net") }}</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in latest.topProcs.slice(0, 5)" :key="p.pid" class="mono" tabindex="0"
+                  @click="drillToProcess({ pid: p.pid })" @keydown.enter="drillToProcess({ pid: p.pid })">
+                  <td :title="`${p.name} · PID ${p.pid}`">{{ p.display || p.name }}</td>
+                  <td :style="{ color: pctColor(p.cpu) }">{{ p.cpu.toFixed(1) }}%</td>
+                  <td>{{ fmtBytes(p.mem) }}</td>
+                  <td :title="fmtSpeed(p.diskBps)">{{ fmtSpeedCompact(p.diskBps) }}</td>
+                  <td :title="fmtSpeed(p.netBps)">{{ fmtSpeedCompact(p.netBps) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-if="!latest.topProcs.length" class="empty">{{ t("common.none") }}</div>
           </div>
-          <p class="p-sub" :title="nets.map((n) => n.name).join('\n')">{{ mainNet?.name ?? t("ov.noAdapter") }}</p>
-          <LineChart :option="netOption" height="96px" />
         </section>
 
-        <!-- 磁盘 -->
-        <section class="card s4">
-          <div class="p-head">
-            <h3>{{ t("ov.disk") }}</h3>
-            <span class="p-val mono">
-              <em class="c-orange">{{ fmtSpeed(store.latest?.diskReadBps ?? 0) }}</em>
-              <em class="c-red">{{ fmtSpeed(store.latest?.diskWriteBps ?? 0) }}</em>
-            </span>
-          </div>
-          <p class="p-sub">{{ t("ov.diskNote") }}</p>
-          <LineChart :option="diskOption" height="72px" />
-          <div class="part-list">
-            <div v-for="d in disks" :key="d.mount" class="part">
-              <span class="part-mount mono">{{ d.mount }}</span>
-              <div class="part-track">
-                <div
-                  class="part-fill"
-                  :style="{ width: `${diskUsedPct(d.total, d.free)}%`, background: pctColor(diskUsedPct(d.total, d.free)) }"
-                ></div>
-              </div>
-              <span class="part-size mono">{{ fmtBytes(d.total - d.free) }} / {{ fmtBytes(d.total) }}</span>
+        <section v-if="host || visible('temps')" class="card system" :class="{ minimal: !host && sensorHint }">
+          <template v-if="host">
+            <h2>{{ t("ov.sysinfo") }}<span class="badge" :class="{ accent: host.isAdmin }">{{ t(host.isAdmin ? 'common.admin' : 'common.standard') }}</span></h2>
+            <dl>
+              <dt>{{ t("ov.hostname") }}</dt><dd class="clip" :title="host.hostName">{{ host.hostName }}</dd>
+              <dt>{{ t("ov.os") }}</dt><dd class="clip" :title="host.os">{{ host.os }}</dd>
+              <dt>{{ t("ov.kernel") }}</dt><dd class="clip mono" :title="host.kernel">{{ host.kernel }}</dd>
+              <dt>CPU</dt><dd class="clip" :title="host.cpuBrand">{{ host.cpuBrand }}</dd>
+              <dt>{{ t("common.uptime") }}</dt><dd class="mono">{{ fmtUptime(latest.uptimeSecs) }}</dd>
+              <dt>{{ t("ov.procs") }}</dt><dd class="mono">{{ latest.procCount }}</dd>
+            </dl>
+          </template>
+          <template v-if="visible('temps')">
+            <div v-if="latest.sensorSource === 'hwinfo' || latest.cpuPowerWatts != null" class="line power">
+              <span v-if="latest.sensorSource === 'hwinfo'" class="badge green" :title="t('ov.sensorHwinfo')">HWiNFO</span>
+              <template v-if="latest.cpuPowerWatts != null">
+                <span>{{ t("ov.cpuPower") }}</span><b class="mono">{{ latest.cpuPowerWatts.toFixed(1) }} W</b>
+              </template>
             </div>
-          </div>
+            <div v-if="latest.battery" class="line battery">
+              {{ t("ov.battery") }} · {{ t(latest.battery.acOnline ? 'ov.ac' : 'ov.onBattery') }}
+              <b class="mono">{{ percent(latest.battery.percent) }}</b>
+            </div>
+            <div v-if="latest.temps.length" class="sensors" :aria-label="t('ov.temps')">
+              <div v-for="(sensor, index) in latest.temps" :key="index" class="line">
+                <span class="clip" :title="sensor.label">{{ sensor.label }}</span><b class="mono">{{ sensor.celsius.toFixed(1) }}°C</b>
+              </div>
+            </div>
+            <div v-if="fans.length" class="sensors fans" :aria-label="t('ov.fans')">
+              <div v-for="(fan, index) in fans" :key="index" class="fan">
+                <svg class="spin-fan" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"
+                  :style="{ '--fan-dur': fanDuration(fan.rpm), animationPlayState: fan.rpm > 0 ? 'running' : 'paused' }">
+                  <path v-for="n in 5" :key="n" :transform="`rotate(${72*n} 12 12)`" d="M11 9C8 4 12 1 16 2Q20 4 16 6L13 9Z"/>
+                  <circle cx="12" cy="12" r="2.4"/>
+                </svg>
+                <span class="clip" :title="fan.label">{{ fan.label }}</span>
+                <b class="mono">{{ fan.rpm }} RPM</b>
+              </div>
+            </div>
+            <div v-if="sensorHint" class="t-sub hint" :title="t('ov.sensorHint')">{{ t("ov.sensorHint") }}</div>
+          </template>
         </section>
 
-        <!-- 系统信息 -->
-        <section class="card s12">
-          <div class="p-head">
-            <h3>{{ t("ov.sysinfo") }}</h3>
-            <span v-if="temps.length > 0" class="chip-row">
-              <span
-                v-for="t in temps.slice(0, 4)"
-                :key="t.label"
-                class="chip mono"
-                :style="{ color: pctColor(t.celsius) }"
-              >{{ t.label }} {{ t.celsius.toFixed(0) }}°C</span>
-            </span>
+        <section v-if="visible('net')" class="card io">
+          <h2>{{ t("ov.card.net") }}<span class="t-sub" :title="adapter">{{ adapter || t("common.all") }}</span></h2>
+          <TelemetryChart :series="netSeries" :revision="tick" :height="132" :fmt="fmtSpeedCompact" />
+          <div class="line totals">
+            <span>{{ t("hist.traffic") }}</span>
+            <b class="mono down">↓ {{ fmtBytes(selectedNet.received) }}</b>
+            <b class="mono up">↑ {{ fmtBytes(selectedNet.sent) }}</b>
           </div>
-          <div class="sys-grid">
-            <div class="fact"><span>{{ t("ov.hostname") }}</span><b>{{ staticInfo?.hostName ?? "—" }}</b></div>
-            <div class="fact"><span>{{ t("ov.os") }}</span><b>{{ staticInfo?.os ?? "—" }}</b></div>
-            <div class="fact"><span>{{ t("ov.kernel") }}</span><b class="mono">{{ staticInfo?.kernel ?? "—" }}</b></div>
-            <div class="fact"><span>{{ t("ov.cores") }}</span><b class="mono">{{ staticInfo ? `${staticInfo.physicalCores || "?"} 核 / ${staticInfo.logicalCores} 线程` : "—" }}</b></div>
-            <div class="fact wide"><span>{{ t("ov.cpuBrand") }}</span><b :title="staticInfo?.cpuBrand">{{ staticInfo?.cpuBrand ?? "—" }}</b></div>
-            <div v-if="gpu" class="fact wide"><span>{{ t("ov.gpuBrand") }}</span><b :title="gpu.name">{{ gpu.name }}<i class="dim"> · {{ fmtBytes(gpu.memTotal) }} {{ t("ov.vram") }}</i></b></div>
-            <div class="fact"><span>{{ t("common.uptime") }}</span><b>{{ fmtUptime(store.latest?.uptimeSecs ?? 0) }}</b></div>
-            <div class="fact"><span>{{ t("ov.procs") }}</span><b class="mono">{{ store.latest?.procCount ?? "—" }}</b></div>
-            <div v-if="store.latest?.battery" class="fact">
-              <span>电池</span>
-              <b class="mono">{{ store.latest.battery.percent }}% · {{ store.latest.battery.acOnline ? t("ov.acOn") : t("ov.acOff") }}</b>
+          <div v-if="nets.length" class="adapters">
+            <button v-for="n in [{ name: '', rxBps: allNet.rx, txBps: allNet.tx }, ...nets]" :key="n.name"
+              :aria-pressed="adapter === n.name" @click="adapter = n.name">
+              <span class="clip" :title="n.name">{{ n.name || t("common.all") }}</span>
+              <span class="mono">↓ {{ fmtSpeed(n.rxBps) }}</span><span class="mono">↑ {{ fmtSpeed(n.txBps) }}</span>
+            </button>
+          </div>
+          <div v-else class="empty">{{ t("ov.noAdapter") }}</div>
+        </section>
+
+        <section v-if="visible('disk')" class="card io">
+          <h2>{{ t("ov.card.disk") }}<span class="badge">{{ t(physical ? "ov.diskPdh" : "ov.diskProc") }}</span></h2>
+          <TelemetryChart :series="diskSeries" :revision="tick" :height="132" :fmt="fmtSpeedCompact" />
+          <div v-if="physical" class="line totals">{{ t("ov.diskActive") }}<b class="mono">{{ latest.diskActivePct.toFixed(1) }}%</b></div>
+          <div class="volumes">
+            <div v-for="d in volumes" :key="d.mount" class="volume">
+              <div class="line">
+                <b class="mono clip" :title="d.mount">{{ d.mount }}</b><span class="clip">{{ d.fs }} · {{ d.kind }}</span>
+                <span class="space">{{ t('ov.memAvail') }} <span class="mono">{{ fmtBytes(d.free) }} / {{ fmtBytes(d.total) }}</span></span>
+              </div>
+              <div class="bar-track" :title="percent(d.used)"><div class="bar-fill" :style="fill(d.used)" /></div>
+              <div v-if="d.diskInstance || d.readBps > 0 || d.writeBps > 0 || d.activePct > 0"
+                class="disk-io mono" :title="[d.diskInstance, t('ov.diskActive') + ' ' + percent(d.activePct)].filter(Boolean).join(' · ')">
+                <span class="read">R {{ fmtSpeedCompact(d.readBps) }}</span> ·
+                <span class="up">W {{ fmtSpeedCompact(d.writeBps) }}</span>
+                <div class="activity" :class="{ 'pulse-dot': d.activePct > 60 }" :style="{ color: pctColor(d.activePct) }">
+                  <div class="bar-fill" :style="fill(d.activePct)" />
+                </div>
+                {{ percent(d.activePct) }}
+              </div>
             </div>
           </div>
         </section>
@@ -261,267 +370,209 @@ const temps = computed(() => store.latest?.temps ?? []);
 </template>
 
 <style scoped>
-.live {
+.count { flex: none; }
+.live, .line, h2, .thermal {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-.live .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
-  transition: background 0.2s;
-}
-.live.on {
-  color: var(--text-2);
-}
-.live.on .dot {
-  background: var(--green);
-}
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 10px;
-}
-.s4 { grid-column: span 4; }
-.s8 { grid-column: span 8; }
-.s12 { grid-column: span 12; }
-
-/* 面板头：标签在左，数值在右，中段留给元信息 */
-.p-head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-.p-head h3 {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-2);
-}
-.p-val {
-  margin-left: auto;
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: -0.5px;
-  line-height: 1;
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-}
-.p-val em {
-  font-style: normal;
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: 0;
-}
-.chip {
-  font-size: 10.5px;
-  color: var(--text-2);
-  background: var(--bg-inset);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 1.5px 7px;
-  white-space: nowrap;
-}
-.chip-row {
-  margin-left: auto;
-  display: flex;
-  gap: 6px;
-}
-
-/* 元信息行：GPU/网卡全名放这里，宽度足够不截断，超长用 title 提示 */
-.p-sub {
-  margin: -2px 0 8px;
-  font-size: 11.5px;
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 内存：大数值 + 横条 + 四项事实（可换行，不截断） */
-.mem-bar {
-  height: 6px;
-  background: var(--bg-inset);
-  border-radius: 3px;
-  overflow: hidden;
-  margin: 4px 0 12px;
-}
-.mem-bar-fill {
-  height: 100%;
-  border-radius: 3px;
-  transition: width 0.4s var(--ease);
-}
-.facts {
-  display: grid;
-  grid-template-columns: 1fr;
   gap: 7px;
-  font-size: 12px;
-  min-width: 0;
 }
-.facts.cols {
-  grid-template-columns: 1fr 1fr;
-  margin-top: 10px;
+.live { font-size: 11px; color: var(--text-2); }
+.live i { width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+.live.on { color: var(--green); }
+@media (prefers-reduced-motion: no-preference) {
+  .on i { animation: breathe calc(5 * var(--t-slow)) var(--ease) infinite; }
 }
-.fact {
+@keyframes breathe {
+  50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 16%, transparent); }
+}
+.popup { position: relative; }
+.choices {
+  transform-origin: top right;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 7px);
+  width: 195px;
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elevated);
+  box-shadow: 0 10px 26px color-mix(in srgb, var(--text-1) 10%, transparent);
+}
+.choices label {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  color: var(--text-3);
-  min-width: 0;
-}
-.fact span {
-  flex: 0 0 auto;
-}
-.fact b {
-  color: var(--text-1);
-  font-weight: 500;
-  font-size: 12px;
-  text-align: right;
-  /* 数据字段不静默截断：放不下就换行 */
-  white-space: normal;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-
-/* 每核占用：细密柱列 */
-.core-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 12px;
-}
-.core-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-}
-.core-bar {
-  width: 12px;
-  height: 34px;
-  background: var(--bg-inset);
-  border-radius: 2px;
-  display: flex;
-  align-items: flex-end;
-  overflow: hidden;
-}
-.core-fill {
-  width: 100%;
-  border-radius: 2px 2px 0 0;
-  transition: height 0.4s var(--ease);
-}
-.core-label {
-  font-size: 8.5px;
-  color: var(--text-3);
-  line-height: 1;
-}
-
-/* GPU 显存条 */
-.vram {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 8px 0 2px;
-}
-.vram-track {
-  flex: 1;
-  height: 5px;
-  background: var(--bg-inset);
-  border-radius: 2px;
-  overflow: hidden;
-}
-.vram-fill {
-  height: 100%;
-  border-radius: 2px;
-  transition: width 0.4s var(--ease);
-}
-.vram-text {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--text-2);
-}
-
-/* 分区列表：三列网格，值右对齐可完整展示 */
-.part-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  margin-top: 10px;
-}
-.part {
-  display: grid;
-  grid-template-columns: 26px 1fr auto;
   align-items: center;
   gap: 8px;
+  padding: 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.choices input { accent-color: var(--accent); }
+.choices label:last-child { border-top: 1px solid var(--line); }
+.choices label:hover, tbody tr:hover, .adapters button:hover, button.kpi:hover { background: var(--bg-hover); }
+.hotspots { align-self: flex-start; }
+.hotspots-body { min-height: 196px; height: 196px; }
+.hotspots thead tr { height: 31px; }
+.hotspots tbody tr { height: 33px; }
+.hotspots td, .hotspots th { padding-block: 0; }
+.hotspots td, .kpi strong, .cores .line { transition: color var(--t-med) var(--ease), transform var(--t-med) var(--ease); }
+.hotspots tr:is(:hover, :focus-visible) td:first-child { color: var(--accent); transform: translateX(3px); }
+.bento { display: flex; gap: 12px; flex-wrap: wrap; }
+.bento > section { flex: 1 1 38%; }
+.bento > .wide { flex: 1.4 1 53%; }
+.bento > .io { flex: 1 1 44%; }
+.metrics {
+  display: grid;
+  grid-template-columns: 1fr 1.22fr 1fr 1fr;
+  flex-basis: 100%;
+  padding: 0;
+  overflow: hidden;
+}
+.kpi {
+  font: inherit;
+  text-align: left;
+  border: none;
+  background: transparent;
+  padding: 12px clamp(10px, 1.15vw, 20px);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.kpi + .kpi { border-left: 1px solid var(--line); }
+.kpi { transition: background var(--t-fast), transform var(--t-med) var(--ease), box-shadow var(--t-med) var(--ease); }
+.kpi:hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent), inset 0 -5px 18px var(--accent-soft);
+}
+button.kpi { cursor: pointer; }
+.kpi strong { color: var(--text-1); font-size: clamp(21px, 2vw, 30px); letter-spacing: -.6px; }
+.kpi .rate { font-size: clamp(17px, 1.6vw, 24px); }
+.commit { font-size: 10px; text-align: right; }
+.pulse { max-width: 48%; }
+.line { justify-content: space-between; font-size: 11.5px; }
+.line > span { color: var(--text-2); font-size: 11px; }
+.line > .clip { min-width: 0; }
+.line > .space { margin-left: auto; white-space: nowrap; }
+.read { color: var(--orange); }
+.down { color: var(--green); }
+.up { color: var(--accent); }
+h2 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+h2 span { font-weight: 400; }
+h2 b, h2 button, .system h2 span, .io h2 span { margin-left: auto; }
+h2 b { font-size: 16px; }
+.cores {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(55px, 1fr));
+  gap: 8px 10px;
+  margin-top: 13px;
+  max-height: 119px;
+  overflow-y: auto;
+}
+.cores .line, .cores span { font-size: 10px; margin-bottom: 1px; }
+.cores .bar-fill { transition: width var(--t-slow) var(--ease), background-color var(--t-slow) var(--ease); }
+.compact { grid-template-columns: repeat(auto-fit, minmax(30px, 1fr)); gap: 5px; }
+.compact .bar-track { height: 9px; }
+.graphics { display: flex; flex-direction: column; }
+.gpu-picker {
+  position: relative;
+  border-radius: 12px;
+  font-size: 11px;
+  padding: 2px 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid transparent;
+}
+.gpu-picker:is(:hover, :focus-within) { border-color: var(--accent); }
+.gpu-picker select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+@media (prefers-reduced-motion: no-preference) {
+  .device { animation: switch-device var(--t-med) var(--ease); }
+}
+@keyframes switch-device { from { opacity: 0; transform: translateX(5px); } }
+.device { margin-bottom: 5px; font-size: 12px; color: var(--text-2); }
+.thermal { justify-content: space-between; margin-top: auto; padding-top: 13px; color: var(--text-2); font-size: 11px; }
+.thermal b, .sensors b { color: var(--text-1); }
+.empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--text-2);
+  font-size: 12px;
+  min-height: 90px;
+}
+.empty svg { color: var(--text-3); }
+table { table-layout: fixed; width: 100%; border-spacing: 0; font-size: 11.5px; }
+th, td, .clip { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+th, td { text-align: right; padding: 7px 4px; border-bottom: 1px solid var(--line); }
+th { width: 17%; font-size: 11px; font-weight: 500; color: var(--text-2); background: var(--bg-panel); position: sticky; top: 0; z-index: 1; }
+th:first-child, td:first-child { width: 32%; text-align: left; font-family: var(--font-ui); }
+tbody tr { cursor: pointer; transition: background var(--t-fast); }
+tbody tr:last-child td { border-bottom: 0; }
+dl {
+  margin: 13px 0 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 12px;
+  font-size: 12px;
+}
+dt { color: var(--text-2); }
+dd { margin: 0; text-align: right; }
+.battery, .sensors { margin-top: 12px; }
+.sensors { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px 15px; max-height: 100px; overflow-y: auto; }
+.system.minimal { align-self: flex-start; padding-block: 8px; }
+dl + .power, .system > * + .hint { margin-top: 11px; }
+.power .badge.green { color: var(--green); }
+.power b { white-space: nowrap; }
+.hint { font-size: 11px; }
+.fans { gap: 6px; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); }
+.fan {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  gap: 2px 9px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-inset);
+  color: var(--text-2);
   font-size: 11px;
 }
-.part-mount {
-  color: var(--text-1);
-  font-weight: 600;
-}
-.part-track {
-  height: 5px;
-  background: var(--bg-inset);
-  border-radius: 2px;
-  overflow: hidden;
-}
-.part-fill {
-  height: 100%;
-  border-radius: 2px;
-  transition: width 0.4s var(--ease);
-}
-.part-size {
-  color: var(--text-2);
-  white-space: nowrap;
-}
-
-.sys-grid {
+.fan svg { grid-row: span 2; align-self: center; fill: var(--teal); }
+.disk-io { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 10.5px; color: var(--text-2); }
+.activity { width: 44px; height: 4px; background: var(--line); margin-left: auto; border-radius: 4px; }
+.totals { padding: 12px 0 8px; border-bottom: 1px solid var(--line); }
+.totals b:first-of-type { margin-left: auto; }
+.volumes, .adapters { max-height: 138px; overflow-y: auto; }
+.adapters { margin-top: 6px; }
+.adapters button {
+  width: 100%;
+  text-align: left;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px 26px;
-  margin-top: 2px;
-}
-/* 长字段（处理器/显卡）占两列，一行正好两组，不留空位 */
-.sys-grid .fact.wide {
-  grid-column: span 2;
-}
-.sys-grid .fact b {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sys-grid .fact .dim {
-  font-style: normal;
-  color: var(--text-3);
-}
-
-.c-green { color: var(--green) !important; }
-.c-blue { color: var(--accent) !important; }
-.c-orange { color: var(--orange) !important; }
-.c-red { color: var(--red) !important; }
-
-.empty-hint {
+  grid-template-columns: minmax(0,1fr) 100px 100px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   color: var(--text-2);
-  font-size: 12.5px;
-  text-align: center;
-  padding: 34px 0;
-  line-height: 1.9;
+  font-size: 11.5px;
+  font-family: inherit;
 }
-.empty-hint small {
-  color: var(--text-3);
+.adapters .mono { text-align: right; }
+.adapters button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.volume { margin-top: 10px; }
+.volume .bar-track { margin-top: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .kpi:hover, .hotspots tr:is(:hover, :focus-visible) td:first-child { transform: none; }
 }
-
-@media (max-width: 1180px) {
-  .s8 { grid-column: span 12; }
-  .s4 { grid-column: span 6; }
-  .sys-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 1130px) {
+  .kpi { padding: 10px; }
+  .kpi .line > span { font-size: 10px; }
+  td, th { padding-inline: 2px; }
+  .line { gap: 4px; }
 }
 </style>

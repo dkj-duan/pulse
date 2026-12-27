@@ -1,34 +1,53 @@
 import { computed, reactive, watchEffect } from "vue";
+import type { ThemeMode } from "./types";
 
-export type ThemeMode = "auto" | "light" | "dark";
+export type { ThemeMode };
 
-const stored = localStorage.getItem("pulse-theme") as ThemeMode | null;
+const STORAGE_KEY = "pulse-theme";
+const initial = (localStorage.getItem(STORAGE_KEY) as ThemeMode | null) ?? "auto";
 
 export const theme = reactive({
-  mode: stored ?? "auto",
-  systemDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+  mode: initial as ThemeMode,
+  systemDark:
+    typeof window !== "undefined"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : true,
 });
 
-window
-  .matchMedia("(prefers-color-scheme: dark)")
-  .addEventListener("change", (e) => {
-    theme.systemDark = e.matches;
-  });
+if (typeof window !== "undefined") {
+  window
+    .matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener("change", (e) => {
+      theme.systemDark = e.matches;
+    });
+}
 
 export const isDark = computed(() =>
   theme.mode === "auto" ? theme.systemDark : theme.mode === "dark"
 );
 
-export function setMode(mode: ThemeMode): void {
+export function applyThemeMode(mode: ThemeMode): void {
+  if (theme.mode === mode) return;
   theme.mode = mode;
-  localStorage.setItem("pulse-theme", mode);
+  try {
+    localStorage.setItem(STORAGE_KEY, mode);
+  } catch {
+    // ignore
+  }
+}
+
+export function setMode(mode: ThemeMode): void {
+  applyThemeMode(mode);
 }
 
 watchEffect(() => {
-  document.documentElement.dataset.theme = isDark.value ? "dark" : "light";
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = isDark.value ? "dark" : "light";
+  }
 });
 
 export interface ChartPalette {
+  bg: string;
   text: string;
   textFaint: string;
   grid: string;
@@ -36,44 +55,54 @@ export interface ChartPalette {
   tooltipBg: string;
   tooltipBorder: string;
   tooltipText: string;
+  accent: string;
   blue: string;
   green: string;
   orange: string;
+  red: string;
   pink: string;
   teal: string;
+  purple: string;
 }
 
 const lightPalette: ChartPalette = {
-  text: "#5b636c",
-  textFaint: "#9aa2aa",
-  grid: "#dcdad3",
-  axisPointer: "#b6b4ac",
-  tooltipBg: "#ffffff",
-  tooltipBorder: "#cfcdc5",
-  tooltipText: "#1b1e22",
-  blue: "#1c6fd6",
-  green: "#1d9a5b",
-  orange: "#b97a17",
-  pink: "#d5423a",
-  teal: "#0e9494",
+  bg: "#ffffff",
+  text: "#4e5660",
+  textFaint: "#8b949e",
+  grid: "#e3e1da",
+  axisPointer: "#9aa2aa",
+  tooltipBg: "rgba(255, 255, 255, 0.96)",
+  tooltipBorder: "#d0cec6",
+  tooltipText: "#16191d",
+  accent: "#1b6be0",
+  blue: "#1b6be0",
+  green: "#169457",
+  orange: "#c47c14",
+  red: "#d63f38",
+  pink: "#cc446b",
+  teal: "#0c8f8f",
+  purple: "#7c52d6",
 };
 
 const darkPalette: ChartPalette = {
-  text: "#9aa3ad",
-  textFaint: "#626c76",
-  grid: "#2b323a",
-  axisPointer: "#4a545e",
-  tooltipBg: "#1d2227",
-  tooltipBorder: "#3a434c",
-  tooltipText: "#e3e6ea",
+  bg: "#15181d",
+  text: "#98a2ae",
+  textFaint: "#5f6975",
+  grid: "#232830",
+  axisPointer: "#4c5664",
+  tooltipBg: "rgba(21, 24, 29, 0.96)",
+  tooltipBorder: "#343c47",
+  tooltipText: "#e6eaef",
+  accent: "#4da3ff",
   blue: "#4da3ff",
-  green: "#42c878",
-  orange: "#e0a23c",
-  pink: "#e5544b",
-  teal: "#3ac0c0",
+  green: "#3dd080",
+  orange: "#e6a43c",
+  red: "#f0564e",
+  pink: "#e6678d",
+  teal: "#39c4c4",
+  purple: "#a282ff",
 };
 
-/** ECharts 不能用 CSS 变量，这里给一份跟随主题的具体色值 */
 export const palette = computed<ChartPalette>(() =>
   isDark.value ? darkPalette : lightPalette
 );

@@ -4,12 +4,14 @@ use sysinfo::{Pid, System};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
 
+use crate::AppState;
 use crate::alerts::AlertConfig;
+use crate::config::{self, AppSettings};
+use crate::history::SpikeSnapshot;
 use crate::history::{HistoryDb, HistorySummary, MinuteStat};
 use crate::netstat::ConnInfo;
-use crate::startup::StartupItem;
 use crate::sampler::Sample;
-use crate::AppState;
+use crate::startup::StartupItem;
 
 pub fn fmt_bytes_short(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -36,11 +38,18 @@ pub struct StaticInfo {
     pub physical_cores: usize,
     pub logical_cores: usize,
     pub app_version: String,
+    pub is_admin: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcInfo {
+    #[serde(default)]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub mem_trend: &'static str,
+    #[serde(default)]
+    pub mem_growth_bytes: i64,
     pub pid: u32,
     pub parent_pid: Option<u32>,
     pub name: String,
@@ -58,6 +67,94 @@ pub struct ProcInfo {
     /// ETW 每进程网速(B/s);未启用时为 0
     pub net_rx: u64,
     pub net_tx: u64,
+    pub status: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDetail {
+    #[serde(default)]
+    company: Option<String>,
+    #[serde(default)]
+    mem_trend: &'static str,
+    #[serde(default)]
+    mem_growth_bytes: i64,
+    #[serde(default)]
+    product_name: Option<String>,
+    #[serde(default)]
+    signer_status: &'static str,
+    #[serde(default)]
+    priority: &'static str,
+    #[serde(default)]
+    affinity_mask: u64,
+    #[serde(default)]
+    affinity_mask_hex: String,
+    #[serde(default)]
+    system_affinity_mask_hex: String,
+    #[serde(default)]
+    logical_cores: usize,
+    pid: u32,
+    parent_pid: Option<u32>,
+    parent_name: Option<String>,
+    name: String,
+    display: Option<String>,
+    description: Option<String>,
+    path: Option<String>,
+    cmd: Vec<String>,
+    cwd: Option<String>,
+    start_time_secs: u64,
+    run_time_secs: u64,
+    cpu: f32,
+    mem: u64,
+    virtual_mem: u64,
+    disk_read: u64,
+    disk_write: u64,
+    net_rx: u64,
+    net_tx: u64,
+    status: &'static str,
+    suspended: bool,
+    connections: Vec<ConnInfo>,
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+#[tauri::command]
+pub fn update_settings(app: AppHandle, patch: serde_json::Value) -> Result<AppSettings, String> {
+    config::update(&app, |s| s.patch(patch))
+}
+#[tauri::command]
+pub fn apply_profile(app: AppHandle, profile: String) -> Result<AppSettings, String> {
+    config::update(&app, |s| s.apply_profile(&profile))
+}
+#[tauri::command]
+pub fn set_ui_demand(state: State<'_, AppState>, main_visible: bool, process_view: bool) {
+    state.ui_demand.set(main_visible, process_view);
+}
+#[tauri::command]
+pub fn get_spike_snapshots(
+    state: State<'_, AppState>,
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<SpikeSnapshot> {
+    state
+        .history_db
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|db| db.spike_snapshots(start_ms, end_ms))
+        .unwrap_or_default()
+}
+#[tauri::command]
+pub async fn show_main_window(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::ensure_main_window(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -80,104 +177,274 @@ pub fn get_history(state: State<'_, AppState>, seconds: u32) -> Vec<Sample> {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
         .saturating_sub(seconds as u64 * 1000);
-    let picked: Vec<Sample> = hist.iter().filter(|s| s.ts >= cutoff).cloned().collect();
-    drop(hist);
-    downsample(picked, 720)
-}
-
-fn downsample(mut samples: Vec<Sample>, max_points: usize) -> Vec<Sample> {
-    if samples.len() <= max_points {
-        return samples;
-    }
-    let step = samples.len().div_ceil(max_points);
-    samples = samples.into_iter().step_by(step).collect();
+    let count = hist.iter().rev().take_while(|s| s.ts >= cutoff).count();
+    let step = count.div_ceil(720).max(1);
+    let mut samples: Vec<_> = hist
+        .iter()
+        .rev()
+        .take(count)
+        .step_by(step)
+        .cloned()
+        .collect();
+    samples.reverse();
     samples
 }
 
+fn process_status(p: &sysinfo::Process, suspended: bool) -> &'static str {
+    use sysinfo::ProcessStatus;
+    if suspended {
+        return "suspended";
+    }
+    match p.status() {
+        ProcessStatus::Run => "running",
+        ProcessStatus::Idle | ProcessStatus::Sleep => "sleeping",
+        ProcessStatus::Stop => "suspended",
+        _ => "other",
+    }
+}
+
+impl AppState {
+    pub fn network_rates(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, (u64, u64)>> {
+        let map = if crate::nettrace::active() {
+            &self.net_bps
+        } else {
+            &self.tcp_bps
+        };
+        map.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn process_interval(&self) -> f64 {
+        self.process_elapsed_us.load(Ordering::Relaxed) as f64 / 1_000_000.
+    }
+}
+
 #[tauri::command]
-pub fn get_processes(state: State<'_, AppState>, sort_by: String, desc: Option<bool>) -> Vec<ProcInfo> {
-    let sys = state
-        .sys
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // sysinfo 的进程 CPU 是单核归一化（16 线程最多 1600%），
-    // 这里除以核心数，与任务管理器「整机占用」口径对齐（最多 100%）
-    let ncpu = sys.cpus().len().max(1) as f32;
-    // 网速来源:管理员走 ETW(全量),否则 TCP EStats(仅 TCP)
-    let net_bps = if crate::nettrace::active() {
-        state
-            .net_bps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    } else {
-        state
-            .tcp_bps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    };
-    // 内存口径对齐任务管理器(专用工作集);查询失败回退 sysinfo 的 RSS
+pub async fn get_processes(
+    app: AppHandle,
+    sort_by: String,
+    desc: Option<bool>,
+) -> Result<Vec<ProcInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || processes(&app.state::<AppState>(), sort_by, desc))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub fn processes(state: &AppState, sort_by: String, desc: Option<bool>) -> Vec<ProcInfo> {
     let pws = crate::ntutil::private_working_sets();
-    let app_windows = crate::winlist::app_windows();
-    let window_pids = &app_windows.pids;
-    let titles = &app_windows.titles;
-    let mut list: Vec<ProcInfo> = sys
+    let windows = crate::winlist::app_windows();
+    let rates = state.network_rates().clone();
+    let suspended = state
+        .suspended_pids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+    let ncpu = sys.cpus().len().max(1) as f32;
+    let dt = state.process_interval();
+    let history = state
+        .proc_mem_history
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut list: Vec<_> = sys
         .processes()
-        .iter()
-        .map(|(pid, p)| {
+        .values()
+        .map(|p| {
+            let pid = p.pid().as_u32();
             let io = p.disk_usage();
-            let (net_rx, net_tx) = net_bps
-                .get(&pid.as_u32())
-                .copied()
-                .unwrap_or((0, 0));
+            let (net_rx, net_tx) = rates.get(&pid).copied().unwrap_or_default();
+            let (mem_trend, mem_growth_bytes) = history
+                .get(&pid)
+                .map(crate::sampler::analyze_mem_trend)
+                .unwrap_or(("stable", 0));
             ProcInfo {
-                pid: pid.as_u32(),
+                company: None,
+                mem_trend,
+                mem_growth_bytes,
+                pid,
                 parent_pid: p.parent().map(|x| x.as_u32()),
                 name: p.name().to_string_lossy().into_owned(),
-                cpu: p.cpu_usage() / ncpu,
-                mem: pws.get(&pid.as_u32()).copied().unwrap_or_else(|| p.memory()),
-                path: p.exe().map(|e| e.to_string_lossy().into_owned()),
-                disk_read: io.read_bytes,
-                disk_write: io.written_bytes,
-                has_window: window_pids.contains(&pid.as_u32()),
-                display: if window_pids.contains(&pid.as_u32()) {
-                    titles
-                        .get(&pid.as_u32())
-                        .cloned()
-                        .or_else(|| {
-                            p.exe()
-                                .and_then(|e| crate::verinfo::file_description(&e.to_string_lossy()))
-                        })
-                } else {
-                    None
-                },
+                cpu: (p.cpu_usage() / ncpu).clamp(0., 100.),
+                mem: pws.get(&pid).copied().unwrap_or_else(|| p.memory()),
+                path: p.exe().map(|path| path.to_string_lossy().into_owned()),
+                disk_read: crate::sampler::rate(io.read_bytes, dt),
+                disk_write: crate::sampler::rate(io.written_bytes, dt),
+                has_window: windows.pids.contains(&pid),
+                display: windows.titles.get(&pid).cloned(),
                 net_rx,
                 net_tx,
+                status: process_status(p, suspended.contains(&pid)),
             }
         })
         .collect();
-    let app_count = list.iter().filter(|p| p.has_window).count();
-    eprintln!("[get_processes] 总 {} 个进程,{} 个有窗口(枚举 {} 个)", list.len(), app_count, window_pids.len());
-    let desc = desc.unwrap_or(true);
+    drop(history);
+    drop(sys);
+    for row in &mut list {
+        if let Some(path) = row.path.as_deref() {
+            let meta = crate::verinfo::metadata(path);
+            row.company = meta.company;
+            if row.has_window && row.display.is_none() {
+                row.display = meta.description;
+            }
+        }
+    }
     match sort_by.as_str() {
-        "mem" => list.sort_by(|a, b| b.mem.cmp(&a.mem)),
-        "name" => {
-            list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            if desc {
-                list.reverse();
-            }
-        }
-        "pid" => {
-            list.sort_by_key(|p| p.pid);
-            if desc {
-                list.reverse();
-            }
-        }
-        // 默认按 CPU 排序
-        _ => list.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal)),
+        "mem" => list.sort_by_key(|p| p.mem),
+        "name" => list.sort_by_cached_key(|p| p.name.to_lowercase()),
+        "pid" => list.sort_by_key(|p| p.pid),
+        "disk" => list.sort_by_key(|p| p.disk_read.saturating_add(p.disk_write)),
+        "net" => list.sort_by_key(|p| p.net_rx.saturating_add(p.net_tx)),
+        _ => list.sort_by(|a, b| a.cpu.total_cmp(&b.cpu)),
+    }
+    if desc.unwrap_or(true) {
+        list.reverse();
     }
     list
+}
+
+#[tauri::command]
+pub async fn get_process_detail(app: AppHandle, pid: u32) -> Result<ProcessDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || process_detail(&app.state::<AppState>(), pid))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn process_detail(state: &AppState, pid: u32) -> Result<ProcessDetail, String> {
+    let id = Pid::from_u32(pid);
+    let (affinity, system) = crate::ntutil::get_process_affinity(pid).unwrap_or_default();
+    let priority = crate::ntutil::get_process_priority(pid);
+    let (mem_trend, mem_growth_bytes) = state
+        .proc_mem_history
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&pid)
+        .map(crate::sampler::analyze_mem_trend)
+        .unwrap_or(("stable", 0));
+    let suspended = state
+        .suspended_pids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&pid);
+    let (net_rx, net_tx) = state.network_rates().get(&pid).copied().unwrap_or_default();
+    let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+    let p = sys
+        .process(id)
+        .ok_or_else(|| format!("进程 {pid} 不存在或已退出"))?;
+    let io = p.disk_usage();
+    let dt = state.process_interval();
+    let status = process_status(p, suspended);
+    let mut detail = ProcessDetail {
+        priority,
+        company: None,
+        product_name: None,
+        signer_status: "unknown",
+        affinity_mask: affinity & ((1u64 << 53) - 1),
+        affinity_mask_hex: format!("{affinity:#x}"),
+        system_affinity_mask_hex: format!("{system:#x}"),
+        logical_cores: sys.cpus().len(),
+        mem_trend,
+        mem_growth_bytes,
+        pid,
+        parent_pid: p.parent().map(|x| x.as_u32()),
+        parent_name: p
+            .parent()
+            .and_then(|x| sys.process(x))
+            .map(|q| q.name().to_string_lossy().into_owned()),
+        name: p.name().to_string_lossy().into_owned(),
+        path: p.exe().map(|path| path.to_string_lossy().into_owned()),
+        display: None,
+        description: None,
+        cmd: p
+            .cmd()
+            .iter()
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect(),
+        cwd: p.cwd().map(|path| path.to_string_lossy().into_owned()),
+        start_time_secs: p.start_time(),
+        run_time_secs: p.run_time(),
+        cpu: (p.cpu_usage() / sys.cpus().len().max(1) as f32).clamp(0., 100.),
+        mem: p.memory(),
+        virtual_mem: p.virtual_memory(),
+        disk_read: crate::sampler::rate(io.read_bytes, dt),
+        disk_write: crate::sampler::rate(io.written_bytes, dt),
+        net_rx,
+        net_tx,
+        status,
+        suspended: status == "suspended",
+        connections: Vec::new(),
+    };
+    drop(sys);
+    // 仅按需查询命令行和工作目录，避免重置采样线程的 CPU/IO 差分基准。
+    if detail.cmd.is_empty() || detail.cwd.is_none() {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+        let mut extra = System::new();
+        extra.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[id]),
+            true,
+            ProcessRefreshKind::new()
+                .with_cmd(UpdateKind::Always)
+                .with_cwd(UpdateKind::Always),
+        );
+        if let Some(p) = extra
+            .process(id)
+            .filter(|p| p.start_time() == detail.start_time_secs)
+        {
+            if !p.cmd().is_empty() {
+                detail.cmd = p
+                    .cmd()
+                    .iter()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .collect();
+            }
+            if let Some(path) = p.cwd() {
+                detail.cwd = Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    detail.mem = crate::ntutil::private_working_sets()
+        .get(&pid)
+        .copied()
+        .unwrap_or(detail.mem);
+    if let Some(path) = detail.path.as_deref() {
+        let meta = crate::verinfo::metadata(path);
+        detail.description = meta.description;
+        detail.company = meta.company;
+        detail.product_name = meta.product_name;
+        detail.signer_status = crate::verinfo::verify_signature(path);
+    }
+    detail.display = crate::winlist::app_windows()
+        .titles
+        .remove(&pid)
+        .or_else(|| detail.description.clone());
+    detail.connections = crate::netstat::get_connections()
+        .into_iter()
+        .filter(|c| c.pid == pid)
+        .collect();
+    Ok(detail)
+}
+
+#[tauri::command]
+pub fn set_process_priority(pid: u32, priority: String) -> Result<(), String> {
+    crate::ntutil::set_process_priority(pid, &priority)
+}
+
+#[tauri::command]
+pub fn set_process_affinity(pid: u32, mask_hex: String) -> Result<(), String> {
+    let text = mask_hex.trim();
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的十六进制掩码".into());
+    }
+    let mask = u64::from_str_radix(hex, 16).map_err(|_| "掩码超出 64 位范围")?;
+    crate::ntutil::set_process_affinity(pid, mask)
+}
+
+#[tauri::command]
+pub fn trim_process_memory(pid: u32) -> Result<crate::ntutil::TrimMemoryResult, String> {
+    crate::ntutil::trim_process_memory(pid)
 }
 
 #[tauri::command]
@@ -193,15 +460,44 @@ pub fn kill_process(state: State<'_, AppState>, pid: u32) -> Result<bool, String
 }
 
 #[tauri::command]
-pub fn suspend_process(pid: u32) -> Result<(), String> {
-    crate::ntutil::suspend_process(pid)
+pub fn suspend_process(state: State<'_, AppState>, pid: u32) -> Result<(), String> {
+    if pid == std::process::id() {
+        return Err("无法挂起 Pulse 自身".into());
+    }
+    let mut suspended = state
+        .suspended_pids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !suspended.contains(&pid) {
+        crate::ntutil::suspend_process(pid)?;
+        suspended.insert(pid);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn resume_process(pid: u32) -> Result<(), String> {
-    crate::ntutil::resume_process(pid)
+pub fn resume_process(state: State<'_, AppState>, pid: u32) -> Result<(), String> {
+    let mut suspended = state
+        .suspended_pids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    crate::ntutil::resume_process(pid)?;
+    suspended.remove(&pid);
+    Ok(())
 }
 
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn kill_process_tree(pid: u32) -> Result<(), String> {
+    Err(format!("此系统不支持结束进程树 {pid}"))
+}
+#[cfg(not(windows))]
+#[tauri::command]
+pub fn open_file_location(path: String) -> Result<(), String> {
+    Err(format!("此系统不支持定位文件 {path}"))
+}
+
+#[cfg(windows)]
 #[tauri::command]
 pub fn kill_process_tree(pid: u32) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -218,6 +514,7 @@ pub fn kill_process_tree(pid: u32) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn open_file_location(path: String) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -251,6 +548,7 @@ pub fn get_system_static(state: State<'_, AppState>) -> StaticInfo {
             .unwrap_or_else(|| "未知".into()),
         physical_cores: sys.physical_core_count().unwrap_or(0),
         logical_cores: cpus.len(),
+        is_admin: crate::nettrace::is_admin(),
         app_version: env!("CARGO_PKG_VERSION").into(),
     }
 }
@@ -271,11 +569,13 @@ pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn set_alert_config(state: State<'_, AppState>, config: AlertConfig) {
-    *state
-        .alert_config
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+pub fn set_alert_config(app: AppHandle, config: AlertConfig) {
+    if let Err(e) = config::update(&app, |s| {
+        s.alert = config;
+        Ok(())
+    }) {
+        eprintln!("告警设置未保存：{e}");
+    }
 }
 
 #[tauri::command]
@@ -312,6 +612,17 @@ pub fn get_history_summary(state: State<'_, AppState>, start_ms: i64) -> History
             minutes: 0,
         },
     }
+}
+
+#[tauri::command]
+pub async fn export_diagnostic_report(
+    app: AppHandle,
+    path: String,
+    format: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::report::export(&app, path, &format))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -375,8 +686,10 @@ pub fn get_services() -> Vec<crate::services::ServiceInfo> {
 }
 
 #[tauri::command]
-pub fn control_service(name: String, action: String) -> Result<(), String> {
-    crate::services::control_service(&name, &action)
+pub async fn control_service(name: String, action: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::services::control_service(&name, &action))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Serialize)]
@@ -397,19 +710,11 @@ pub fn get_sample_config(app: AppHandle) -> SampleConfig {
 
 #[tauri::command]
 pub fn set_sample_interval(app: AppHandle, interval_ms: u32) -> Result<u32, String> {
-    let ms = interval_ms.clamp(250, 10_000);
-    let state = app.state::<AppState>();
-    state.sample_interval.store(ms, Ordering::Relaxed);
-    // 持久化到数据目录 pulse-config.json
-    let dir = crate::resolve_data_dir(&app);
-    let file = dir.join("pulse-config.json");
-    let mut v: serde_json::Value = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    v["sampleIntervalMs"] = serde_json::json!(ms);
-    std::fs::write(&file, v.to_string()).map_err(|e| format!("写入配置失败：{e}"))?;
-    Ok(ms)
+    config::update(&app, |s| {
+        s.sample_interval_ms = interval_ms;
+        Ok(())
+    })
+    .map(|s| s.sample_interval_ms)
 }
 
 #[tauri::command]
@@ -418,19 +723,21 @@ pub fn set_widget_visible(app: AppHandle, visible: bool) -> Result<(), String> {
         .get_webview_window("widget")
         .ok_or_else(|| "悬浮窗未创建".to_string())?;
     if visible {
-        win.show().map_err(|e| e.to_string())
+        win.show().map_err(|e| e.to_string())?;
     } else {
-        win.hide().map_err(|e| e.to_string())
+        win.hide().map_err(|e| e.to_string())?;
     }
+    let _ = tauri::Emitter::emit(&app, "widget-visibility", visible);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn set_widget_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
-    let win = app
-        .get_webview_window("widget")
-        .ok_or_else(|| "悬浮窗未创建".to_string())?;
-    win.set_ignore_cursor_events(enabled)
-        .map_err(|e| e.to_string())
+    config::update(&app, |s| {
+        s.widget.click_through = enabled;
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -444,7 +751,6 @@ pub fn is_widget_visible(app: AppHandle) -> bool {
 pub fn nettrace_available() -> bool {
     crate::nettrace::active()
 }
-
 
 #[tauri::command]
 pub async fn ping_latency(host: String) -> Option<f64> {
@@ -490,7 +796,10 @@ pub fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
     let new_dir = PathBuf::from(&trimmed);
     std::fs::create_dir_all(&new_dir).map_err(|e| format!("创建目录失败：{e}"))?;
 
+    let state = app.state::<AppState>();
+    let settings = state.settings.lock().unwrap_or_else(|p| p.into_inner());
     let old_dir = crate::resolve_data_dir(&app);
+    settings.save(&new_dir)?;
     let base = app
         .path()
         .app_data_dir()
@@ -514,15 +823,14 @@ pub fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
         ] {
             let from = old_dir.join(name);
             let to = new_dir.join(name);
-            if from.exists() && from != to {
-                if std::fs::rename(&from, &to).is_err() {
-                    std::fs::copy(&from, &to).map_err(|e| format!("迁移数据失败：{e}"))?;
-                    let _ = std::fs::remove_file(&from);
-                }
+            if from.exists() && from != to && std::fs::rename(&from, &to).is_err() {
+                std::fs::copy(&from, &to).map_err(|e| format!("迁移数据失败：{e}"))?;
+                let _ = std::fs::remove_file(&from);
             }
         }
     }
 
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
     // 3. 写覆盖标记（下次启动按此目录加载）
     let marker = base.join("data-location.json");
     std::fs::write(
@@ -539,4 +847,24 @@ pub fn set_data_dir(app: AppHandle, path: String) -> Result<String, String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(db);
 
     Ok(new_dir.to_string_lossy().into_owned())
+}
+
+#[test]
+fn process_detail_and_status() {
+    let state = AppState::new();
+    let pid = std::process::id();
+    let detail = process_detail(&state, pid).unwrap();
+    assert_eq!(detail.pid, pid);
+    assert!(!detail.suspended);
+    assert!(detail.connections.iter().all(|c| c.pid == pid));
+    let json = serde_json::to_value(detail).unwrap();
+    assert!(json.get("parentPid").is_some() && json.get("runTimeSecs").is_some());
+    assert_eq!(json["memTrend"], "stable");
+    assert!(json["affinityMaskHex"].as_str().unwrap().starts_with("0x"));
+    assert!(json.get("signerStatus").is_some());
+    state.suspended_pids.lock().unwrap().insert(pid);
+    let detail = process_detail(&state, pid).unwrap();
+    assert!(detail.suspended);
+    assert_eq!(detail.status, "suspended");
+    assert!(process_detail(&state, u32::MAX).is_err());
 }

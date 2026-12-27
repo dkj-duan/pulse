@@ -1,565 +1,196 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
 import { animate, motion, useMotionValue } from "motion-v";
 import type { MinuteStat } from "../types";
 import { palette } from "../theme";
 import { fmtBytes, fmtSpeed } from "../utils";
-import { t } from "../i18n";
+import { i18n, t } from "../i18n";
 
-/* ══ 网络流量堆叠卡（移植自 Bencho StackedBars，MIT）═════════
-   每个小时（或天）一根柱：下载/上传两段堆叠，基线下反挂该时段
-   的下载峰值速率——总量讲平衡，峰值讲异常，和原卡的 escalated 同构。
-
-   ── 悬停 ────────────────────────────────────────────────
-   指针下的列套上一圈 ring，其余各柱向卡底色退灰（color-mix 混色，
-   不是淡出），tooltip 以弹簧滑到柱旁，带日期、总量与构成。
-
-   ── 24 小时 / 7 天 ─────────────────────────────────────
-   由页面右上角的分段控件驱动，本卡不自设开关；数据取历史库
-   分钟采样：量 = netRx/TxBytes 累加，峰值 = 时段内 netRxAvg 最大。
-   同一数据变化时柱体沿 transition 平滑变形；首次进入视口时
-   全体柱从基线错峰长出。 */
-
-const props = defineProps<{
-  stats: MinuteStat[];
-  mode: "24h" | "7d";
-}>();
-
+// 网络流量堆叠卡，沿用 Bencho StackedBars（MIT）的双向柱图和弹簧指示器。
+const props = defineProps<{ stats: MinuteStat[]; mode: "24h" | "7d" | "14d" }>();
 interface Bucket {
   ts: number;
-  down: number; // 下载量（字节累加）
-  up: number; // 上传量（字节累加）
-  peak: number; // 下载峰值速率（B/s）
   label: string;
-  short: string;
+  down: number;
+  up: number;
+  peak: number;
 }
 
-/* 分钟 → 小时/天桶：缺数据的时段不落桶（没有柱），与历史页口径一致 */
-const buckets = computed<Bucket[]>(() => {
-  const out = new Map<number, Bucket>();
+const hourly = computed(() => props.mode === "24h");
+const buckets = computed(() => {
+  const groups = new Map<number, Bucket>();
   for (const s of props.stats) {
     const d = new Date(s.ts);
-    let key: number;
-    let label: string;
-    if (props.mode === "24h") {
-      d.setMinutes(0, 0, 0);
-      key = d.getTime();
-      label = `${String(d.getHours()).padStart(2, "0")}:00`;
-    } else {
-      d.setHours(0, 0, 0, 0);
-      key = d.getTime();
-      label = `${d.getMonth() + 1}/${d.getDate()}`;
+    if (hourly.value) d.setMinutes(0, 0, 0);
+    else d.setHours(0, 0, 0, 0);
+    const ts = d.getTime();
+    let bucket = groups.get(ts);
+    if (!bucket) {
+      const date = (d.getMonth() + 1) + "/" + d.getDate();
+      const hour = String(d.getHours()).padStart(2, "0") + ":00";
+      bucket = { ts, label: hourly.value ? date + " " + hour : date, down: 0, up: 0, peak: 0 };
+      groups.set(ts, bucket);
     }
-    let b = out.get(key);
-    if (!b) {
-      b = { ts: key, down: 0, up: 0, peak: 0, label, short: label };
-      out.set(key, b);
-    }
-    b.down += s.netRxBytes;
-    b.up += s.netTxBytes;
-    if (s.netRxAvg > b.peak) b.peak = s.netRxAvg;
+    bucket.down += s.netRxBytes;
+    bucket.up += s.netTxBytes;
+    bucket.peak = Math.max(bucket.peak, s.netRxAvg);
   }
-  return [...out.values()].sort((a, b) => a.ts - b.ts).filter((b) => b.down + b.up > 0);
+  return [...groups.values()].sort((a, b) => a.ts - b.ts);
 });
+const totals = computed(() => buckets.value.reduce((sum, b) => ({
+  down: sum.down + b.down, up: sum.up + b.up, peak: Math.max(sum.peak, b.peak),
+}), { down: 0, up: 0, peak: 0 }));
 
-/* ── 几何常量：与原组件一致，别随手改 ── */
-const CH = 104; // 基线上方绘图区
-const BH = 22; // 基线下方峰值条区
-const SEG_GAP = 2; // 堆叠段之间的缝
-const LIFT = 2; // 基线与柱之间的空气
-const TIP_W = 132;
-const MAXCOL = 26; // 柱宽上限：卡片宽了也别变成色块
-const SPRING = { type: "spring", stiffness: 420, damping: 40 } as const;
-
-const n = computed(() => buckets.value.length);
-
-/* 绘图区实测宽度 → 列距；gap 让位规则与原组件相同（柱最窄 3px）。
-   plot 在首帧可能不存在（暂无数据走空态），元素出现/更替时都要重绑 RO */
-const plotEl = ref<HTMLElement | null>(null);
-const CW = ref(0);
-let ro: ResizeObserver | null = null;
-function bindRo(): void {
-  ro?.disconnect();
-  ro = null;
-  const el = plotEl.value;
-  if (!el) return;
-  ro = new ResizeObserver((es) => {
-    CW.value = es[0]?.contentRect.width ?? 0;
-  });
-  ro.observe(el);
-}
-watch(plotEl, () => nextTick(bindRo));
-onMounted(bindRo);
-onBeforeUnmount(() => ro?.disconnect());
-
-const g = computed(() => Math.max(1, Math.min(6, (CW.value - 3 * n.value) / Math.max(1, n.value - 1))));
-const bw = computed(() => {
-  if (n.value === 0) return 0;
-  const raw = (CW.value - g.value * (n.value - 1)) / n.value;
-  return Math.min(MAXCOL, raw);
-});
-/* 柱宽被上限截断后整体居中，避免贴边 */
-const origin = computed(() => Math.max(0, (CW.value - (bw.value * n.value + g.value * (n.value - 1))) / 2));
-const r = computed(() => Math.min(2, bw.value / 2));
-
-const totals = computed(() => buckets.value.map((b) => b.down + b.up));
-const maxT = computed(() => Math.max(1, ...totals.value));
-const maxP = computed(() => Math.max(1, ...buckets.value.map((b) => b.peak)));
-const scale = computed(() => (CH - LIFT - 2 - SEG_GAP) / maxT.value);
-
-const layout = computed(() =>
-  buckets.value.map((b) => {
-    const down = Math.max(2, b.down * scale.value);
-    const up = Math.max(2, b.up * scale.value);
+const above = 108;
+const below = 27;
+const tipWidth = 178;
+const plot = ref<HTMLElement>();
+const width = ref(0);
+const count = computed(() => buckets.value.length);
+const pitch = computed(() => width.value / Math.max(1, count.value));
+const barWidth = computed(() => Math.min(36, pitch.value * 0.72));
+const layout = computed(() => {
+  const max = buckets.value.reduce((v, b) => Math.max(v, b.down + b.up), 1);
+  const scale = (above - 6) / max;
+  return buckets.value.map((b, i) => {
+    const down = b.down ? Math.max(1, b.down * scale) : 0;
+    const up = b.up ? Math.max(1, b.up * scale) : 0;
+    const offset = down + (down && up ? 2 : 0);
     return {
-      down,
-      up,
-      top: down + SEG_GAP + up,
-      peak: Math.max(3, (b.peak / maxP.value) * (BH - LIFT - 2)),
+      ...b, downH: down, upH: up, offset, top: offset + up,
+      peakH: b.peak ? Math.max(1, b.peak / totals.value.peak * (below - 5)) : 0,
+      x: (i + 0.5) * pitch.value - barWidth.value / 2,
     };
-  })
-);
-
-/* 总量数字：逐字符 pop——按代数 key，数字变了才是新元素，各自播一次入场。
-   首帧不播；只有变化才播（gen 从 0 起）。 */
-const totalStr = computed(() => fmtBytes(totals.value.reduce((s, v) => s + v, 0)));
-const gen = ref(0);
-let lastTotal = "";
-watchEffect(() => {
-  const t = totalStr.value;
-  if (lastTotal !== "" && t !== lastTotal) gen.value++;
-  lastTotal = t;
+  });
 });
 
-/* 进入视口一次后触发基线生长（IntersectionObserver，同原组件） */
-const rootEl = ref<HTMLElement | null>(null);
 const seen = ref(false);
-let io: IntersectionObserver | null = null;
+let ro: ResizeObserver | undefined;
+let io: IntersectionObserver | undefined;
 onMounted(() => {
-  const el = rootEl.value;
-  if (!el || seen.value) return;
-  if (typeof IntersectionObserver === "undefined") {
-    seen.value = true;
-    return;
-  }
-  io = new IntersectionObserver(
-    (es) => {
-      if (es.some((e) => e.isIntersecting)) {
-        seen.value = true;
-        io?.disconnect();
-      }
-    },
-    { threshold: 0.3 }
-  );
-  io.observe(el);
+  if (!plot.value) return;
+  ro = new ResizeObserver(([entry]) => { width.value = entry.contentRect.width; });
+  ro.observe(plot.value);
+  io = new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) {
+      seen.value = true;
+      io?.disconnect();
+    }
+  });
+  io.observe(plot.value);
 });
-onBeforeUnmount(() => io?.disconnect());
+onBeforeUnmount(() => {
+  ro?.disconnect();
+  io?.disconnect();
+});
 
-/* 悬停列：ring 与 tooltip 的弹簧位移（motion-v 取代原 framer-motion） */
 const at = ref<number | null>(null);
-const cur = computed(() => (at.value !== null && at.value < n.value ? buckets.value[at.value] : null));
+const cur = computed(() => at.value == null ? null : layout.value[at.value]);
+function clear() { at.value = null; }
+watch(() => props.mode, clear);
+function pick(event: PointerEvent) {
+  if (!plot.value || !pitch.value || !count.value) return;
+  const local = event.clientX - plot.value.getBoundingClientRect().left;
+  at.value = Math.max(0, Math.min(count.value - 1, Math.floor(local / pitch.value)));
+}
+function move(step: number) {
+  if (!count.value) return;
+  at.value = Math.max(0, Math.min(count.value - 1, (at.value ?? 0) + step));
+}
 
 const ringX = useMotionValue(0);
 const ringY = useMotionValue(0);
-const ringH = useMotionValue(0);
 const tipX = useMotionValue(0);
-let placed = false; // 首次出现就地放好，之后才弹簧滑移
-
-watchEffect(() => {
-  const i = at.value;
-  if (i === null || i >= n.value || !seen.value) {
+const spring = { type: "spring", stiffness: 440, damping: 39 } as const;
+let placed = false;
+watchEffect((onCleanup) => {
+  const b = cur.value;
+  if (!b || !seen.value) {
     placed = false;
     return;
   }
-  const L = layout.value[i];
-  if (!L) return;
-  const left = origin.value + i * (bw.value + g.value);
-  const x = left - 3;
-  const up = seen.value ? L.top : 0;
-  const down = seen.value ? L.peak : 0;
-  const y = CH - LIFT - up - 3;
-  const h = up + LIFT + 1 + LIFT + down + 6;
-  /* 贴在柱旁：右边放得下放右边，否则放左边（原组件规则） */
-  const right = left + bw.value + 8;
-  const tx =
-    right + TIP_W <= CW.value || left - 8 - TIP_W < 0
-      ? Math.min(CW.value - TIP_W, right)
-      : left - 8 - TIP_W;
-  if (!placed) {
-    ringX.set(x);
+  const right = b.x + barWidth.value + 10;
+  const tx = right + tipWidth <= width.value ? right : Math.max(0, b.x - tipWidth - 10);
+  const y = above - b.top - 5;
+  if (!placed || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    ringX.set(b.x - 3);
     ringY.set(y);
-    ringH.set(h);
     tipX.set(tx);
   } else {
-    animate(ringX, x, SPRING);
-    animate(ringY, y, SPRING);
-    animate(ringH, h, SPRING);
-    animate(tipX, tx, SPRING);
+    const transitions = [
+      animate(ringX, b.x - 3, spring),
+      animate(ringY, y, spring),
+      animate(tipX, tx, spring),
+    ];
+    onCleanup(() => transitions.forEach(anim => anim.stop()));
   }
   placed = true;
 });
 
-function pick(e: PointerEvent): void {
-  const rect = plotEl.value?.getBoundingClientRect();
-  if (!rect || rect.width === 0 || n.value === 0) return;
-  const i = Math.floor(((e.clientX - rect.left) / rect.width) * n.value);
-  at.value = Math.max(0, Math.min(n.value - 1, i));
-}
-function down(e: PointerEvent): void {
-  try {
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-  } catch {
-    /* 脚本化触发时可能没有 pointerId */
-  }
-  pick(e);
-}
-function up(e: PointerEvent): void {
-  try {
-    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-  } catch {
-    /* 同上 */
-  }
-  if (e.pointerType !== "mouse") at.value = null;
-}
-function clear(): void {
-  at.value = null;
-}
-
-const sub = computed(() => (props.mode === "24h" ? t("hist.trafficSub24") : t("hist.trafficSub7d")));
+const peakLabel = computed(() => i18n.locale === "zh" ? "下载峰值速率" : "Peak down");
 </script>
 
 <template>
-  <div ref="rootEl" class="stb" :data-scrub="cur ? '' : undefined" :style="{ '--stb-r': `${r}px`, '--stb-rr': `${r + 3}px` }">
-    <div class="stb-head">
-      <div class="stb-titles">
-        <div class="stb-title">{{ t("hist.traffic") }}</div>
-        <div class="stb-sub">{{ sub }}</div>
+  <section class="card traffic" :class="{ inspecting: !!cur }"
+    :style="{ '--down': palette.green, '--up': palette.accent, '--peak': palette.orange }">
+    <header>
+      <h2>{{ t("hist.trafficCard") }}</h2>
+      <span class="badge">{{ hourly ? (i18n.locale === 'zh' ? '按小时' : 'Hourly') : (i18n.locale === 'zh' ? '按天' : 'Daily') }}</span>
+      <strong class="mono">{{ fmtBytes(totals.down + totals.up) }}</strong>
+      <span class="legend down">{{ t("hist.trafficDown") }} <b class="mono">{{ fmtBytes(totals.down) }}</b></span>
+      <span class="legend up">{{ t("hist.trafficUp") }} <b class="mono">{{ fmtBytes(totals.up) }}</b></span>
+      <span class="legend peak">{{ peakLabel }} <b class="mono">{{ fmtSpeed(totals.peak) }}</b></span>
+    </header>
+    <div ref="plot" class="plot" :style="{ height: above + below + 'px' }"
+      tabindex="0" :aria-label="t('hist.trafficCard')"
+      @pointerdown="pick" @pointermove="pick" @pointercancel="clear" @pointerleave="clear"
+      @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)" @keydown.esc="clear" @blur="clear">
+      <div class="base" :style="{ top: above + 'px' }"></div>
+      <div v-for="(b, index) in layout" :key="b.ts" class="col" :class="{ hot: at === index }"
+        :style="{ width: barWidth + 'px', transform: 'translateX(' + b.x + 'px)', '--delay': index * 10 + 'ms' }">
+        <i class="down" :style="{ bottom: below + 2 + 'px', transform: 'scaleY(' + (seen ? b.downH : 0) + ')' }"></i>
+        <i class="up" :style="{ bottom: below + 2 + 'px', transform: 'translateY(' + (seen ? -b.offset : 0) + 'px) scaleY(' + (seen ? b.upH : 0) + ')' }"></i>
+        <i class="peak" :style="{ top: above + 3 + 'px', transform: 'scaleY(' + (seen ? b.peakH : 0) + ')' }"></i>
       </div>
-    </div>
-
-    <div class="stb-figure">
-      <span class="stb-num" :aria-label="totalStr">
-        <span
-          v-for="(ch, i) in totalStr"
-          :key="`${gen}-${i}`"
-          class="stb-digit"
-          :data-pop="gen > 0 || undefined"
-          :style="{ '--i': i }"
-          aria-hidden="true"
-          >{{ ch }}</span
-        >
-      </span>
-      <span class="stb-unit">{{ t("hist.trafficTotal") }}</span>
-    </div>
-
-    <div v-if="n === 0" class="stb-empty">{{ t("hist.empty") }}</div>
-    <div
-      v-else
-      ref="plotEl"
-      class="stb-plot"
-      :style="{ height: `${CH + 1 + BH}px` }"
-      @pointerdown="down"
-      @pointermove="pick"
-      @pointerup="up"
-      @pointercancel="clear"
-      @pointerleave="clear"
-    >
-      <span class="stb-base" :style="{ top: `${CH}px` }" />
-      <div
-        v-for="(b, i) in buckets"
-        :key="b.ts"
-        class="stb-col"
-        :data-on="at === i || undefined"
-        :style="{ left: `${origin + i * (bw + g)}px`, width: `${bw}px`, '--i': i }"
-      >
-        <span
-          class="stb-bar"
-          :style="{ '--c': palette.green, bottom: `${BH + 1 + LIFT}px`, height: `${seen ? layout[i].down : 0}px` }"
-        />
-        <span
-          class="stb-bar"
-          :style="{ '--c': palette.blue, bottom: `${BH + 1 + LIFT + (seen ? layout[i].down + SEG_GAP : 0)}px`, height: `${seen ? layout[i].up : 0}px` }"
-        />
-        <span
-          class="stb-esc"
-          :style="{ top: `${CH + 1 + LIFT}px`, height: `${seen ? layout[i].peak : 0}px` }"
-        />
-      </div>
-
-      <motion.span
-        class="stb-ring"
-        aria-hidden="true"
-        :style="{ x: ringX, y: ringY, height: ringH, width: `${bw + 6}px` }"
-      />
-
-      <motion.div class="stb-tip" :style="{ x: tipX, width: `${TIP_W}px` }" :aria-hidden="cur ? undefined : 'true'">
+      <motion.span class="ring" :style="{ x: ringX, y: ringY, width: barWidth + 6, height: cur ? cur.top + cur.peakH + 11 : 0 }" />
+      <motion.div class="tip" :style="{ x: tipX, width: tipWidth }" aria-live="polite">
         <template v-if="cur">
-          <div class="stb-tip-head">
-            <span>{{ cur.label }}</span>
-            <b>{{ fmtBytes(cur.down + cur.up) }}</b>
-          </div>
-          <div class="stb-tip-row">
-            <i :style="{ '--c': palette.green }" />
-            <span>{{ t("hist.down") }}</span>
-            <b>{{ fmtBytes(cur.down) }}</b>
-          </div>
-          <div class="stb-tip-row">
-            <i :style="{ '--c': palette.blue }" />
-            <span>{{ t("hist.up") }}</span>
-            <b>{{ fmtBytes(cur.up) }}</b>
-          </div>
-          <div class="stb-tip-row" data-esc>
-            <i />
-            <span>{{ t("hist.peakRate") }}</span>
-            <b>{{ fmtSpeed(cur.peak) }}</b>
-          </div>
+          <div class="mono">{{ cur.label }} <b>{{ fmtBytes(cur.down + cur.up) }}</b></div>
+          <div class="legend down">{{ t("hist.trafficDown") }} <b class="mono">{{ fmtBytes(cur.down) }}</b></div>
+          <div class="legend up">{{ t("hist.trafficUp") }} <b class="mono">{{ fmtBytes(cur.up) }}</b></div>
+          <div class="legend peak">{{ peakLabel }} <b class="mono">{{ fmtSpeed(cur.peak) }}</b></div>
         </template>
       </motion.div>
     </div>
-
-    <div class="stb-axis">
-      <span>{{ buckets[0]?.short }}</span>
-      <span>{{ buckets[n - 1]?.short }}</span>
-    </div>
-  </div>
+    <footer class="mono">
+      <span v-for="(b, i) in buckets" :key="b.ts" :style="{ width: pitch + 'px' }">
+        {{ pitch >= 42 || i % 2 === 0 ? (hourly ? b.label.slice(-5, -3) + 'h' : b.label) : '' }}
+      </span>
+    </footer>
+  </section>
 </template>
 
 <style scoped>
-/* ══ StackedBars → TrafficCard（仪器面板版）═══
-   令牌映射（原组件读 Bencho 的全局令牌，这里全部落在组件根上，不外泄）：
-   --fill-on   → var(--text-1)
-   --fill-slab → var(--bg-panel)（实底面板；退灰混色也回到面板色）
-   --pane-edge → var(--border-card) → var(--line)
-   --font-ui   → 继承全局字体栈
-   类别色走 theme.ts 调色板（下载=绿、上传=蓝），峰值=--orange */
-.stb {
-  --stb-slab: var(--bg-panel);
-  --stb-soft: var(--text-2);
-  --stb-mute: var(--text-3);
-  --stb-faint: var(--text-3);
-  --stb-w12: var(--line);
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
-  color: var(--text-1);
-  font-size: 13px;
-  user-select: none;
-  -webkit-user-select: none;
-  transition: border-color var(--t-fast) ease;
-}
-.stb:hover {
-  border-color: var(--line-strong);
-}
-
-/* 头部：标题 + 数据窗说明 */
-.stb-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.stb-titles {
-  flex: 1;
-  min-width: 0;
-}
-.stb-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-2);
-  line-height: 18px;
-}
-.stb-sub {
-  font-size: 11px;
-  color: var(--stb-mute);
-  line-height: 15px;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 总量数字 */
-.stb-figure {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: -4px;
-}
-.stb-num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 26px;
-  font-weight: 600;
-  letter-spacing: -0.5px;
-  line-height: 30px;
-}
-.stb-unit {
-  font-size: 11px;
-  color: var(--stb-mute);
-}
-
-/* 每个字符轻轻上浮就位，从左到右 30ms 错开——
-   只报数据更新，不抢戏 */
-.stb-digit {
-  display: inline-block;
-}
-.stb-digit[data-pop] {
-  animation: stb-pop 0.24s var(--ease) both;
-  animation-delay: calc(var(--i, 0) * 30ms);
-}
-@media (prefers-reduced-motion: reduce) {
-  .stb-digit[data-pop] {
-    animation: none;
-  }
-}
-
-/* 绘图区：绝对定位的列，每段各自一个圆角小块 */
-.stb-plot {
-  position: relative;
-  width: 100%;
-  touch-action: none;
-  cursor: crosshair;
-}
-.stb-empty {
-  padding: 36px 0;
-  text-align: center;
-  font-size: 12px;
-  color: var(--stb-faint);
-}
-.stb-base {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 1px;
-  background: var(--stb-w12);
-}
-.stb-col {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-}
-.stb-bar,
-.stb-esc {
-  position: absolute;
-  left: 0;
-  right: 0;
-  border-radius: var(--stb-r);
-  transition:
-    height 400ms var(--ease) calc(var(--i) * 10ms),
-    bottom 400ms var(--ease) calc(var(--i) * 10ms),
-    background-color 130ms ease;
-}
-.stb-bar {
-  background-color: var(--c);
-}
-/* 基线下的峰值条：独立一色，与堆叠段区分 */
-.stb-esc {
-  background-color: var(--orange);
-}
-
-/* 刷选时其余柱向面板底色退灰（混色而非淡出） */
-.stb[data-scrub] .stb-col:not([data-on]) .stb-bar {
-  background-color: color-mix(in srgb, var(--c) 30%, var(--stb-slab));
-}
-.stb[data-scrub] .stb-col:not([data-on]) .stb-esc {
-  background-color: color-mix(in srgb, var(--orange) 30%, var(--stb-slab));
-}
-
-.stb-ring {
-  position: absolute;
-  top: 0;
-  left: 0;
-  box-sizing: border-box;
-  border: 1px solid var(--text-3);
-  border-radius: var(--stb-rr);
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 130ms ease;
-}
-.stb[data-scrub] .stb-ring {
-  opacity: 1;
-}
-
-/* tooltip：贴柱滑动（弹簧由 motion-v 驱动），实底面板保证可读 */
-.stb-tip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: var(--stb-slab);
-  border: 1px solid var(--line-strong);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
-  font-size: 11.5px;
-  line-height: 15px;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 130ms ease;
-}
-.stb[data-scrub] .stb-tip {
-  opacity: 1;
-}
-.stb-tip-head,
-.stb-tip-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-.stb-tip-head {
-  justify-content: space-between;
-  color: var(--stb-mute);
-  margin-bottom: 2px;
-}
-.stb-tip b {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-weight: 500;
-  color: var(--text-1);
-}
-.stb-tip-row span {
-  flex: 1;
-  color: var(--stb-soft);
-}
-.stb-tip-row b {
-  font-weight: 500;
-}
-.stb-tip-row i {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 1px;
-  background-color: var(--c);
-}
-.stb-tip-row[data-esc] i {
-  background-color: var(--orange);
-}
-
-/* 页脚：首末时间刻度 */
-.stb-axis {
-  display: flex;
-  justify-content: space-between;
-  margin-top: -4px;
-  font-size: 10px;
-  line-height: 13px;
-  color: var(--stb-faint);
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-@keyframes stb-pop {
-  from {
-    transform: translateY(0.15em);
-    opacity: 0;
-  }
-  to {
-    transform: none;
-    opacity: 1;
-  }
-}
+header, .legend, .tip > div, footer { display: flex; align-items: center; gap: 6px; }
+header { gap: 12px; flex-wrap: wrap; color: var(--text-2); font-size: 11px; }
+h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-1); }
+strong { margin-right: auto; font-size: 17px; color: var(--text-1); }
+b { margin-left: auto; font-weight: 500; color: var(--text-1); }
+.down { --color: var(--down); }
+.up { --color: var(--up); }
+.peak { --color: var(--peak); }
+.legend::before { content: ""; height: 7px; width: 7px; border-radius: 2px; background: var(--color); }
+.plot { position: relative; margin: 17px 0 4px; touch-action: pan-y; cursor: crosshair; }
+.base, .col, .col i, .ring, .tip { position: absolute; left: 0; }
+.base { right: 0; height: 1px; background: var(--line-strong); }
+.col { top: 0; bottom: 0; }
+.col i { width: 100%; height: 1px; transform-origin: bottom; background: var(--color); transition: transform var(--t-slow) var(--ease) var(--delay), background var(--t-fast); }
+.col i.peak { transform-origin: top; }
+.inspecting .col:not(.hot) i { background: color-mix(in srgb, var(--color) 32%, var(--bg-panel)); }
+.ring, .tip { top: 0; border-radius: 5px; pointer-events: none; opacity: 0; transition: opacity var(--t-fast); }
+.ring { border: 1px solid var(--text-2); }
+.tip { display: grid; gap: 5px; padding: 9px; font-size: 11px; background: var(--bg-elevated); border: 1px solid var(--line-strong); color: var(--text-2); }
+.inspecting .ring, .inspecting .tip { opacity: 1; }
+footer { gap: 0; text-align: center; color: var(--text-3); font-size: 10.5px; }
+@media (prefers-reduced-motion: reduce) { .col i { transition: none; } }
 </style>

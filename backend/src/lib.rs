@@ -1,21 +1,32 @@
 mod alerts;
+mod auto_profile;
 mod commands;
+mod config;
+mod ext_sensors;
 mod history;
 mod icons;
 mod netstat;
 mod nettrace;
 mod ntutil;
+mod pdh_win;
+mod report;
 mod sampler;
 mod services;
 mod startup;
+#[cfg(windows)]
 mod tcpspeed;
-mod verinfo;
+mod tray_icon;
+#[cfg(not(windows))]
+mod tcpspeed {
+    pub fn tick(_: &crate::AppState, _: f64) {}
+}
 mod updater;
+mod verinfo;
 mod winlist;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use sysinfo::System;
@@ -26,7 +37,28 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use alerts::AlertConfig;
 use history::HistoryDb;
 
+pub struct UiDemand {
+    main_visible: AtomicBool,
+    process_view: AtomicBool,
+}
+impl UiDemand {
+    fn visible(&self) -> bool {
+        self.main_visible.load(Ordering::Relaxed) || self.process_view.load(Ordering::Relaxed)
+    }
+    fn set(&self, visible: bool, process: bool) {
+        self.main_visible.store(visible, Ordering::Relaxed);
+        self.process_view.store(process, Ordering::Relaxed);
+    }
+}
+
 pub struct AppState {
+    pub settings: Mutex<config::AppSettings>,
+    pub ui_demand: UiDemand,
+    pub main_hide_gen: AtomicU64,
+    pub proc_mem_history: Mutex<HashMap<u32, sampler::MemoryPoints>>,
+    pub sampler_thread: OnceLock<std::thread::Thread>,
+    pub suspended_pids: Mutex<HashSet<u32>>,
+    pub process_elapsed_us: AtomicU32,
     pub sys: Mutex<System>,
     pub latest: Mutex<Option<sampler::Sample>>,
     pub history: Mutex<VecDeque<sampler::Sample>>,
@@ -40,14 +72,15 @@ pub struct AppState {
     /// 采样间隔（毫秒，低功耗模式可调），下限 250
     pub sample_interval: AtomicU32,
     /// ETW 累计字节数(pid -> (rx, tx))
-    pub net_totals: Mutex<HashMap<u32, (u64, u64)>>,
+    pub net_totals: RwLock<HashMap<u32, (AtomicU64, AtomicU64)>>,
     /// 上 tick 的累计快照(差值基线)
-    pub net_prev: Mutex<HashMap<u32, (u64, u64)>>,
+    pub net_prev: Mutex<HashMap<u32, (u64, u64, Instant)>>,
     /// 每 tick 速率(pid -> (rx_bps, tx_bps))
     pub net_bps: Mutex<HashMap<u32, (u64, u64)>>,
     /// 检查更新后暂存的 Update 对象(供安装命令使用)
     pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     /// TCP EStats 累计基线(非管理员网速路径)
+    #[cfg(windows)]
     pub tcp_prev: Mutex<HashMap<crate::tcpspeed::ConnKey, (u64, u64)>>,
     /// TCP EStats 每 tick 速率(pid -> (rx, tx))
     pub tcp_bps: Mutex<HashMap<u32, (u64, u64)>>,
@@ -56,6 +89,16 @@ pub struct AppState {
 impl AppState {
     fn new() -> Self {
         Self {
+            settings: Mutex::new(config::AppSettings::default()),
+            main_hide_gen: AtomicU64::new(0),
+            proc_mem_history: Mutex::new(HashMap::new()),
+            ui_demand: UiDemand {
+                main_visible: AtomicBool::new(true),
+                process_view: AtomicBool::new(false),
+            },
+            suspended_pids: Mutex::new(HashSet::new()),
+            sampler_thread: OnceLock::new(),
+            process_elapsed_us: AtomicU32::new(1_000_000),
             sys: Mutex::new(System::new_all()),
             latest: Mutex::new(None),
             history: Mutex::new(VecDeque::with_capacity(sampler::HISTORY_CAP + 1)),
@@ -64,28 +107,121 @@ impl AppState {
             alert_cooldowns: Mutex::new(HashMap::new()),
             history_db: Mutex::new(None),
             sample_interval: AtomicU32::new(1000),
-            net_totals: Mutex::new(HashMap::new()),
+            net_totals: RwLock::new(HashMap::new()),
             net_prev: Mutex::new(HashMap::new()),
             net_bps: Mutex::new(HashMap::new()),
             pending_update: Mutex::new(None),
+            #[cfg(windows)]
             tcp_prev: Mutex::new(HashMap::new()),
             tcp_bps: Mutex::new(HashMap::new()),
         }
     }
 }
 
-fn show_main(app: &tauri::AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+fn ensure_main_window(app: &tauri::AppHandle) -> Result<(), String> {
+    // 仅由后台线程调用。串行化托盘和悬浮窗的并发唤醒，避免重复创建同名窗口。
+    static WAKE: Mutex<()> = Mutex::new(());
+    let _guard = WAKE.lock().unwrap_or_else(|p| p.into_inner());
+    app.state::<AppState>()
+        .main_hide_gen
+        .fetch_add(1, Ordering::SeqCst);
+    let win = if let Some(win) = app.get_webview_window("main") {
+        win
+    } else {
+        let cfg = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .ok_or("缺少主窗口配置")?;
+        WebviewWindowBuilder::from_config(app, cfg)
+            .and_then(|b| b.build())
+            .map_err(|e| e.to_string())?
+    };
+    win.show()
+        .and_then(|_| win.unminimize())
+        .and_then(|_| win.set_focus())
+        .map_err(|e| e.to_string())?;
+    app.state::<AppState>()
+        .ui_demand
+        .main_visible
+        .store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+fn hide_main(app: &tauri::AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    if win.hide().is_err() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    state.ui_demand.set(false, false);
+    let generation = state
+        .main_hide_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let seconds = state
+        .settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .idle_destroy_main_secs;
+    if seconds == 0 {
+        return;
+    }
+    let app = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("pulse-idle".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds.into()));
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let state = handle.state::<AppState>();
+                if state.main_hide_gen.load(Ordering::SeqCst) == generation
+                    && state
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .idle_destroy_main_secs
+                        == seconds
+                    && let Some(win) = handle.get_webview_window("main")
+                    && matches!(win.is_visible(), Ok(false))
+                {
+                    let _ = win.destroy();
+                }
+            });
+        });
+}
+
+fn wake_main(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = ensure_main_window(&app) {
+            eprintln!("打开主窗口失败：{e}");
+        }
+    });
+}
+
+fn toggle_main(app: &tauri::AppHandle) {
+    if app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+    {
+        hide_main(app);
+    } else {
+        wake_main(app);
     }
 }
 
 fn toggle_widget(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("widget") {
-        let visible = win.is_visible().unwrap_or(false);
-        let _ = if visible { win.hide() } else { win.show() };
+        let next = !win.is_visible().unwrap_or(false);
+        let ok = if next { win.show() } else { win.hide() }.is_ok();
+        if ok {
+            let _ = tauri::Emitter::emit(app, "widget-visibility", next);
+        }
     }
 }
 
@@ -98,14 +234,13 @@ pub fn resolve_data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
         Err(_) => return std::env::temp_dir().join("pulse"),
     };
     let marker = base.join("data-location.json");
-    if let Ok(txt) = std::fs::read_to_string(&marker) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-            if let Some(dir) = v.get("dataDir").and_then(|d| d.as_str()) {
-                let p = PathBuf::from(dir);
-                if !p.as_os_str().is_empty() && std::fs::create_dir_all(&p).is_ok() {
-                    return p;
-                }
-            }
+    if let Ok(txt) = std::fs::read_to_string(&marker)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+        && let Some(dir) = v.get("dataDir").and_then(|d| d.as_str())
+    {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() && std::fs::create_dir_all(&p).is_ok() {
+            return p;
         }
     }
     base
@@ -127,32 +262,31 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    match shortcut.to_string().as_str() {
-                        // Ctrl+Alt+P：显示 / 隐藏主窗口
-                        "ctrl+alt+p" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let visible = win.is_visible().unwrap_or(false);
-                                if visible && win.is_focused().unwrap_or(false) {
-                                    let _ = win.hide();
-                                } else {
-                                    let _ = win.show();
-                                    let _ = win.unminimize();
-                                    let _ = win.set_focus();
-                                }
-                            }
-                        }
-                        // Ctrl+Alt+W：显示 / 隐藏悬浮窗
-                        "ctrl+alt+w" => toggle_widget(app),
-                        _ => {}
+                    use tauri_plugin_global_shortcut::{Code, Modifiers};
+                    let mods = Modifiers::CONTROL | Modifiers::ALT;
+                    if shortcut.matches(mods, Code::KeyP) {
+                        toggle_main(app);
+                    } else if shortcut.matches(mods, Code::KeyW) {
+                        toggle_widget(app);
                     }
                 })
                 .build(),
         )
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::update_settings,
+            commands::apply_profile,
+            commands::set_ui_demand,
+            commands::get_process_detail,
+            commands::get_spike_snapshots,
+            commands::show_main_window,
             commands::get_latest,
             commands::get_history,
             commands::get_processes,
+            commands::set_process_priority,
+            commands::set_process_affinity,
+            commands::trim_process_memory,
             commands::kill_process,
             commands::suspend_process,
             commands::resume_process,
@@ -165,6 +299,7 @@ pub fn run() {
             commands::get_history_range,
             commands::get_history_summary,
             commands::export_history_csv,
+            commands::export_diagnostic_report,
             commands::get_startup_items,
             commands::get_alert_log,
             commands::clear_alert_log,
@@ -192,17 +327,10 @@ pub fn run() {
             let data_dir = resolve_data_dir(app.handle());
             let _ = std::fs::create_dir_all(&data_dir);
 
-            // 采样间隔：pulse-config.json 覆盖默认 1s
-            if let Ok(txt) = std::fs::read_to_string(data_dir.join("pulse-config.json")) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                    if let Some(ms) = v.get("sampleIntervalMs").and_then(|x| x.as_u64()) {
-                        let ms = (ms as u32).clamp(250, 10_000);
-                        app.state::<AppState>()
-                            .sample_interval
-                            .store(ms, Ordering::Relaxed);
-                    }
-                }
-            }
+            let settings = config::AppSettings::load(&data_dir);
+            let state = app.state::<AppState>();
+            settings.sync_runtime(&state);
+            *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings.clone();
 
             // 全局快捷键（冲突时忽略，不影响其余功能）
             {
@@ -219,13 +347,27 @@ pub fn run() {
             }
 
             // 桌面悬浮小组件窗口
-            let _widget = WebviewWindowBuilder::new(
+            let cfg = &settings.widget;
+            // 与 WidgetView.size 一致，避免加载时短暂裁切。
+            let (width, height): (f64, f64) = match cfg.mode.as_str() {
+                "pill" => (212., if cfg.show_spark { 80. } else { 56. }),
+                "bar" => (350., 34.),
+                _ => (
+                    252.,
+                    40. + if cfg.show_spark { 54. } else { 0. } + cfg.items.len() as f64 * 23.,
+                ),
+            };
+            // 透明 webview 由 WidgetView 使用 settings.widget.opacity 绘制背景，文字保持清晰。
+            let widget = WebviewWindowBuilder::new(
                 app,
                 "widget",
                 WebviewUrl::App("index.html?view=widget".into()),
             )
             .title("Pulse")
-            .inner_size(232.0, 96.0)
+            .inner_size(
+                (width * cfg.font_scale).ceil(),
+                (height * cfg.font_scale).ceil(),
+            )
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -234,6 +376,10 @@ pub fn run() {
             .shadow(false)
             .build()?;
 
+            widget.set_ignore_cursor_events(cfg.click_through)?;
+            if let (Some(x), Some(y)) = (cfg.pos_x, cfg.pos_y) {
+                let _ = widget.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+            }
             sampler::start(app.handle().clone());
 
             // 管理员身份时启动 ETW 每进程网速跟踪
@@ -243,14 +389,34 @@ pub fn run() {
             let widget_item =
                 MenuItem::with_id(app, "widget", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Pulse", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &widget_item, &quit_item])?;
+            let profiles = tauri::menu::Submenu::new(app, "情景模式", true)?;
+            for (id, label) in [
+                ("default", "默认"),
+                ("gaming", "游戏"),
+                ("battery", "节能"),
+                ("debug", "调试"),
+            ] {
+                profiles.append(&MenuItem::with_id(app, id, label, true, None::<&str>)?)?;
+            }
+            let menu = Menu::with_items(app, &[&show_item, &widget_item, &profiles, &quit_item])?;
 
             TrayIconBuilder::with_id("main-tray")
-                .icon(app.default_window_icon().expect("missing window icon").clone())
+                .icon(
+                    app.default_window_icon()
+                        .expect("missing window icon")
+                        .clone(),
+                )
                 .tooltip("Pulse · 系统监控")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => show_main(app),
+                    "open" => {
+                        wake_main(app);
+                    }
+                    id @ ("default" | "gaming" | "battery" | "debug") => {
+                        if let Err(e) = config::update(app, |s| s.apply_profile(id)) {
+                            eprintln!("情景模式切换失败：{e}");
+                        }
+                    }
                     "widget" => toggle_widget(app),
                     "quit" => app.exit(0),
                     _ => {}
@@ -263,15 +429,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let visible = win.is_visible().unwrap_or(false);
-                            if visible && win.is_focused().unwrap_or(false) {
-                                let _ = win.hide();
-                            } else {
-                                show_main(app);
-                            }
-                        }
+                        toggle_main(tray.app_handle());
                     }
                 })
                 .build(app)?;
@@ -280,10 +438,14 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             // 点关闭按钮 = 最小化到托盘，从托盘菜单才能真正退出
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" || window.label() == "widget" {
-                    api.prevent_close();
-                    let _ = window.hide();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && (window.label() == "main" || window.label() == "widget")
+            {
+                api.prevent_close();
+                if window.label() == "main" {
+                    hide_main(window.app_handle());
+                } else if window.hide().is_ok() {
+                    let _ = tauri::Emitter::emit(window.app_handle(), "widget-visibility", false);
                 }
             }
         })

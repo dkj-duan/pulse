@@ -2,6 +2,7 @@
 //! 枚举普通权限即可；启停通常需要管理员权限，失败时返回可读错误。
 
 use serde::Serialize;
+#[cfg(windows)]
 use windows_sys::Win32::System::Services::*;
 
 #[derive(Clone, Serialize)]
@@ -15,6 +16,7 @@ pub struct ServiceInfo {
     pub start_type: String,
 }
 
+#[cfg(windows)]
 fn state_text(code: u32) -> (&'static str, bool) {
     // 返回代码,前端按 locale 映射文案
     match code {
@@ -28,6 +30,7 @@ fn state_text(code: u32) -> (&'static str, bool) {
     }
 }
 
+#[cfg(windows)]
 fn start_type_text(code: u32) -> &'static str {
     match code {
         SERVICE_AUTO_START => "auto",
@@ -39,17 +42,25 @@ fn start_type_text(code: u32) -> &'static str {
     }
 }
 
+#[cfg(windows)]
 unsafe fn pwstr_to_string(p: *const u16) -> String {
-    let mut len = 0usize;
-    while *p.add(len) != 0 {
-        len += 1;
+    unsafe {
+        let mut len = 0usize;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
     }
-    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
 }
 
+#[cfg(windows)]
 pub fn get_services() -> Vec<ServiceInfo> {
     unsafe {
-        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+        let scm = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
         if scm.is_null() {
             return Vec::new();
         }
@@ -109,7 +120,11 @@ pub fn get_services() -> Vec<ServiceInfo> {
         CloseServiceHandle(scm);
 
         // 启动类型：逐个 QueryServiceConfigW（约两百个，总耗时毫秒级）
-        let scm2 = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+        let scm2 = OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_ENUMERATE_SERVICE,
+        );
         if scm2.is_null() {
             return out;
         }
@@ -141,6 +156,7 @@ pub fn get_services() -> Vec<ServiceInfo> {
     }
 }
 
+#[cfg(windows)]
 pub fn control_service(name: &str, action: &str) -> Result<(), String> {
     unsafe {
         // 启停服务需要管理员的 SCM 句柄
@@ -158,26 +174,57 @@ pub fn control_service(name: &str, action: &str) -> Result<(), String> {
             CloseServiceHandle(scm);
             return Err(format!("无法打开服务 {name}（可能权限不足）"));
         }
-        let result = (|| {
-            match action {
-                "start" => {
-                    if StartServiceW(h, 0, std::ptr::null()) == 0 {
-                        return Err(format!("启动服务 {name} 失败（可能权限不足或已在运行）"));
+        let result = (|| match action {
+            "start" | "restart" => {
+                if action == "restart" {
+                    let mut st: SERVICE_STATUS = std::mem::zeroed();
+                    if QueryServiceStatus(h, &mut st) == 0 {
+                        return Err(format!("查询服务 {name} 状态失败"));
                     }
-                    Ok(())
-                }
-                "stop" => {
-                    let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-                    if ControlService(h, SERVICE_CONTROL_STOP, &mut st) == 0 {
-                        return Err(format!("停止服务 {name} 失败（可能权限不足或已停止）"));
+                    if !matches!(st.dwCurrentState, SERVICE_STOPPED | SERVICE_STOP_PENDING)
+                        && ControlService(h, SERVICE_CONTROL_STOP, &mut st) == 0
+                    {
+                        return Err(format!("停止服务 {name} 失败"));
                     }
-                    Ok(())
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while st.dwCurrentState != SERVICE_STOPPED {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(format!("等待服务 {name} 停止超时"));
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+                        if QueryServiceStatus(h, &mut st) == 0 {
+                            return Err(format!("查询服务 {name} 状态失败"));
+                        }
+                    }
                 }
-                _ => Err("未知操作".into()),
+
+                if StartServiceW(h, 0, std::ptr::null()) == 0 {
+                    return Err(format!("启动服务 {name} 失败（可能权限不足或已在运行）"));
+                }
+                Ok(())
             }
+            "stop" => {
+                let mut st: SERVICE_STATUS = std::mem::zeroed();
+                if ControlService(h, SERVICE_CONTROL_STOP, &mut st) == 0 {
+                    return Err(format!("停止服务 {name} 失败（可能权限不足或已停止）"));
+                }
+                Ok(())
+            }
+            _ => Err("未知操作".into()),
         })();
         CloseServiceHandle(h);
         CloseServiceHandle(scm);
         result
     }
+}
+
+#[cfg(not(windows))]
+pub fn get_services() -> Vec<ServiceInfo> {
+    Vec::new()
+}
+#[cfg(not(windows))]
+pub fn control_service(_: &str, _: &str) -> Result<(), String> {
+    Err("此系统不支持服务管理".into())
 }

@@ -122,14 +122,14 @@ fn extract_and_encode(exe: &str) -> Option<String> {
 
         // BGRA -> RGBA；无 alpha 通道的旧图标当作不透明
         let mut has_alpha = false;
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if px[3] != 0 {
                 has_alpha = true;
             }
         }
         if !has_alpha {
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }

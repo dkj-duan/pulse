@@ -16,7 +16,7 @@ pub struct MinuteStat {
     pub cpu_max: f64,
     pub mem_avg: f64,
     pub mem_max: f64,
-    /// GPU 利用率；无 NVIDIA 时为 null
+    /// GPU 利用率；无法获取时为 null
     pub gpu_avg: Option<f64>,
     pub gpu_max: Option<f64>,
     pub net_rx_avg: f64,
@@ -48,6 +48,51 @@ pub struct HistorySummary {
     pub minutes: i64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpikeProc {
+    pub pid: u32,
+    pub name: String,
+    pub cpu: f32,
+    pub mem: u64,
+    pub disk_bps: u64,
+    pub net_bps: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpikeSnapshot {
+    pub ts: i64,
+    pub kind: String,
+    pub value: f64,
+    pub summary: String,
+    pub top_procs: Vec<SpikeProc>,
+}
+
+impl SpikeSnapshot {
+    pub fn new(sample: &crate::sampler::Sample, kind: &str, value: f64, summary: String) -> Self {
+        Self {
+            ts: sample.ts as i64,
+            kind: kind.into(),
+            value,
+            summary,
+            top_procs: sample
+                .top_procs
+                .iter()
+                .take(5)
+                .map(|p| SpikeProc {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    cpu: p.cpu,
+                    mem: p.mem,
+                    disk_bps: p.disk_bps,
+                    net_bps: p.net_bps,
+                })
+                .collect(),
+        }
+    }
+}
+
 const RETENTION_DAYS: i64 = 14;
 
 pub struct HistoryDb {
@@ -58,7 +103,16 @@ impl HistoryDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS minute_stats (
+            "PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS spike_snapshots (
+                ts INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                value REAL NOT NULL,
+                summary TEXT NOT NULL,
+                top_procs_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS minute_stats (
                 ts           INTEGER PRIMARY KEY,
                 cpu_avg      REAL NOT NULL,
                 cpu_max      REAL NOT NULL,
@@ -81,12 +135,67 @@ impl HistoryDb {
             );",
         )
         .map_err(|e| e.to_string())?;
-        // 清理过期数据
-        let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
-        let _ = conn.execute("DELETE FROM minute_stats WHERE ts < ?1", [cutoff]);
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        db.prune();
+        Ok(db)
+    }
+
+    pub fn prune(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let cutoff = now_ms() - RETENTION_DAYS * 86_400_000;
+        for table in ["minute_stats", "spike_snapshots"] {
+            let _ = conn.execute(&format!("DELETE FROM {table} WHERE ts < ?1"), [cutoff]);
+        }
+    }
+
+    pub fn insert_spike(&self, s: &SpikeSnapshot) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(json) = serde_json::to_string(&s.top_procs) else {
+            return;
+        };
+        // 同一帧可能同时触发多条规则，冲突时顺延毫秒，保留所有归因。
+        let mut ts = s.ts;
+        loop {
+            match conn.execute(
+                "INSERT INTO spike_snapshots (ts,kind,value,summary,top_procs_json)
+                VALUES (?1,?2,?3,?4,?5) ON CONFLICT(ts) DO NOTHING",
+                rusqlite::params![ts, s.kind, s.value, s.summary, json],
+            ) {
+                Ok(0) if ts < i64::MAX => ts += 1,
+                Err(e) => {
+                    eprintln!("写入尖峰记录失败：{e}");
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    pub fn spike_snapshots(&self, start_ms: i64, end_ms: i64) -> Vec<SpikeSnapshot> {
+        self.limited_spikes(start_ms, end_ms, -1)
+    }
+    pub fn limited_spikes(&self, start_ms: i64, end_ms: i64, limit: i64) -> Vec<SpikeSnapshot> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT ts,kind,value,summary,top_procs_json FROM spike_snapshots
+             WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts DESC LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([start_ms, end_ms, limit], |r| {
+            Ok(SpikeSnapshot {
+                ts: r.get(0)?,
+                kind: r.get(1)?,
+                value: r.get(2)?,
+                summary: r.get(3)?,
+                top_procs: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn insert(&self, stat: &MinuteStat) {
@@ -147,7 +256,7 @@ impl HistoryDb {
         }
     }
 
-    /// 告警写入历史库（同分钟只留最后一条）
+    /// 告警写入历史库
     pub fn log_alert(&self, ts: i64, rule: &str, message: &str) {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let _ = conn.execute(
@@ -158,9 +267,9 @@ impl HistoryDb {
 
     pub fn alert_log(&self, limit: u32) -> Vec<AlertEntry> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let mut stmt = match conn.prepare(
-            "SELECT ts, rule, message FROM alert_log ORDER BY ts DESC LIMIT ?1",
-        ) {
+        let mut stmt = match conn
+            .prepare("SELECT ts, rule, message FROM alert_log ORDER BY ts DESC LIMIT ?1")
+        {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -258,13 +367,81 @@ impl HistoryDb {
     }
 }
 
-pub fn now_ms_i64() -> i64 {
-    now_ms() as i64
-}
-
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[test]
+fn spike_collision_retention_and_json() {
+    let db = HistoryDb::open(Path::new(":memory:")).unwrap();
+    let now = now_ms();
+    let mut s = SpikeSnapshot {
+        ts: now,
+        kind: "cpu".into(),
+        value: 91.,
+        summary: "CPU".into(),
+        top_procs: vec![SpikeProc {
+            pid: 1,
+            name: "test".into(),
+            cpu: 90.,
+            mem: 5,
+            disk_bps: 300,
+            net_bps: 10,
+        }],
+    };
+    db.insert_spike(&s);
+    s.kind = "alert".into();
+    db.insert_spike(&s);
+    s.ts -= 15 * 86_400_000;
+    db.insert_spike(&s);
+    db.prune();
+    let rows = db.spike_snapshots(0, now + 10);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "alert");
+    assert_eq!(rows[1].top_procs[0].disk_bps, 300);
+    assert_eq!(db.spike_snapshots(now, now).len(), 1);
+}
+#[test]
+fn wal_and_persisted_spike() {
+    let root = std::env::current_dir().unwrap().join("target");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(format!(
+        "history-test-{}-{}.db",
+        std::process::id(),
+        now_ms()
+    ));
+    let ts = now_ms();
+    {
+        let db = HistoryDb::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            assert_eq!(
+                conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "wal"
+            );
+            assert_eq!(
+                conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        db.insert_spike(&SpikeSnapshot {
+            ts,
+            kind: "alert".into(),
+            value: 90.,
+            summary: "测试".into(),
+            top_procs: vec![],
+        });
+    }
+    {
+        let db = HistoryDb::open(&path).unwrap();
+        let rows = db.spike_snapshots(ts, ts);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary, "测试");
+    }
+    std::fs::remove_file(path).unwrap();
 }

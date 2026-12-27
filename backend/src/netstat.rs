@@ -110,7 +110,7 @@ mod win_impl {
     fn fmt_v6(addr: &[u8; 16], port_raw: u32) -> String {
         let port = (port_raw & 0xFFFF) as u16;
         let groups: Vec<u16> = addr
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         // RFC 5952 压缩：最长连续零段（至少 2 组）替换为 ::

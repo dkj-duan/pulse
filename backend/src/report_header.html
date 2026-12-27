@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Pulse · 系统诊断报告</title>
+<style>
+:root{--bg:#edf1f5;--paper:#fff;--ink:#142637;--muted:#526678;--line:#dbe3eb;--tint:#f6f8fb;--accent:#036e76;--low:#159665;--mid:#ce7c0a;--high:#d93c51}
+@media (prefers-color-scheme:dark){:root{--bg:#0d131a;--paper:#151e28;--ink:#e6edf5;--muted:#9eb1c4;--line:#2e3e4d;--tint:#192531;--accent:#68dbd4;--low:#41cf96;--mid:#f5aa4b;--high:#ff6479}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:44px 4% 72px}
+header{border-top:3px solid var(--accent);padding:20px 0}
+.brand{display:flex;gap:10px;align-items:center;font:700 13px Consolas,monospace;letter-spacing:2px;color:var(--accent)}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,4vw,34px);margin:8px 0 2px}p{color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+section,article{border:1px solid var(--line);background:var(--paper);border-radius:9px;overflow:hidden}
+article{padding:16px 20px;color:var(--muted);font-weight:600}
+strong{display:block;color:var(--ink);font:600 clamp(23px,4vw,35px) Consolas,monospace;margin:6px 0 12px}
+.track{background:var(--line);height:4px}i{height:100%;display:block}.low{background:var(--low)}.mid{background:var(--mid)}.high{background:var(--high)}
+main{counter-reset:chapter}
+section{margin-top:18px;counter-increment:chapter}
+h2{font-size:16px;padding:14px 18px;break-after:avoid}
+h2:before{content:counter(chapter,decimal-leading-zero);font:600 13px Consolas,monospace;color:var(--accent);margin-right:12px}
+section p{padding:0 18px 16px}
+table{border-collapse:collapse;width:100%;table-layout:fixed;text-align:left;font-size:13px}
+th,td{border-top:1px solid var(--line);padding:10px 14px;overflow-wrap:anywhere}
+th{background:var(--tint);color:var(--muted);font-size:12px}
+td:first-child{font-weight:600}tr{break-inside:avoid}tr:hover{background:var(--tint)}
+section:first-of-type :is(td,th):first-child{width:24%}
+@media(max-width:760px){main{padding:20px 2%}.cards{grid-template-columns:repeat(2,1fr)}th,td{padding:7px 4px;font-size:11px}article{padding:12px}}
+@media print{main{padding:0}section{overflow:visible}body{background:white}article{break-inside:avoid}thead{display:table-header-group}}
+</style>
+</head>
+<body><main>
+<header>
+<div class="brand"><svg width="40" height="22" viewBox="0 0 40 22" aria-hidden="true"><path d="M0 12 H9 L14 3 L20 20 L26 7 L30 12 H40" fill="none" stroke="currentColor" stroke-width="2"/></svg>PULSE / SYSTEM DIAGNOSTICS</div>
+<h1>系统诊断报告</h1>

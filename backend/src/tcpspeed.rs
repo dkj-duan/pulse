@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, MIB_TCP6ROW,
-    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPTABLE_OWNER_PID, TcpConnectionEstatsData,
-    TCP_ESTATS_DATA_ROD_v0, TCP_TABLE_OWNER_PID_ALL,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPTABLE_OWNER_PID, TCP_ESTATS_DATA_ROD_v0,
+    TCP_TABLE_OWNER_PID_ALL, TcpConnectionEstatsData,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
@@ -46,65 +46,66 @@ pub fn tcp_conns() -> Vec<TcpConn> {
 }
 
 unsafe fn collect(family: u32, v6: bool, out: &mut Vec<TcpConn>) {
-    let mut size: u32 = 0;
-    let _ = GetExtendedTcpTable(
-        std::ptr::null_mut(),
-        &mut size,
-        0,
-        family,
-        TCP_TABLE_OWNER_PID_ALL,
-        0,
-    );
-    if size == 0 {
-        return;
-    }
-    let mut buf = vec![0u8; size as usize];
-    if GetExtendedTcpTable(
-        buf.as_mut_ptr().cast(),
-        &mut size,
-        0,
-        family,
-        TCP_TABLE_OWNER_PID_ALL,
-        0,
-    ) != 0
-    {
-        return;
-    }
-    if v6 {
-        let t = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let n = t.dwNumEntries as usize;
-        let rows = std::slice::from_raw_parts(t.table.as_ptr(), n);
-        for r in rows {
-            out.push(TcpConn {
-                key: ConnKey {
-                    a: u128::from_le_bytes(r.ucLocalAddr),
-                    b: u128::from_le_bytes(r.ucRemoteAddr),
-                    pa: swap_port(r.dwLocalPort),
-                    pb: swap_port(r.dwRemotePort),
-                    v6: true,
-                },
-                pid: r.dwOwningPid,
-            });
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            family,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        if size == 0 {
+            return;
         }
-    } else {
-        let t = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let n = t.dwNumEntries as usize;
-        let rows = std::slice::from_raw_parts(t.table.as_ptr(), n);
-        for r in rows {
-            out.push(TcpConn {
-                key: ConnKey {
-                    a: u128::from(r.dwLocalAddr.to_be()),
-                    b: u128::from(r.dwRemoteAddr.to_be()),
-                    pa: swap_port(r.dwLocalPort),
-                    pb: swap_port(r.dwRemotePort),
-                    v6: false,
-                },
-                pid: r.dwOwningPid,
-            });
+        let mut buf = vec![0u8; size as usize];
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            family,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        ) != 0
+        {
+            return;
+        }
+        if v6 {
+            let t = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+            let n = t.dwNumEntries as usize;
+            let rows = std::slice::from_raw_parts(t.table.as_ptr(), n);
+            for r in rows {
+                out.push(TcpConn {
+                    key: ConnKey {
+                        a: u128::from_le_bytes(r.ucLocalAddr),
+                        b: u128::from_le_bytes(r.ucRemoteAddr),
+                        pa: swap_port(r.dwLocalPort),
+                        pb: swap_port(r.dwRemotePort),
+                        v6: true,
+                    },
+                    pid: r.dwOwningPid,
+                });
+            }
+        } else {
+            let t = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+            let n = t.dwNumEntries as usize;
+            let rows = std::slice::from_raw_parts(t.table.as_ptr(), n);
+            for r in rows {
+                out.push(TcpConn {
+                    key: ConnKey {
+                        a: u128::from(r.dwLocalAddr),
+                        b: u128::from(r.dwRemoteAddr),
+                        pa: swap_port(r.dwLocalPort),
+                        pb: swap_port(r.dwRemotePort),
+                        v6: false,
+                    },
+                    pid: r.dwOwningPid,
+                });
+            }
         }
     }
 }
-
 /// 逐连接读取累计收发字节(DataBytesIn / DataBytesOut)
 fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
     let mut rod: TCP_ESTATS_DATA_ROD_v0 = unsafe { std::mem::zeroed() };
@@ -112,12 +113,18 @@ fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
         if key.v6 {
             let row = MIB_TCP6ROW {
                 State: 0,
-                LocalAddr: unsafe { std::mem::transmute::<[u8; 16], windows_sys::Win32::Networking::WinSock::IN6_ADDR>(key.a.to_le_bytes()) },
+                LocalAddr: std::mem::transmute::<
+                    [u8; 16],
+                    windows_sys::Win32::Networking::WinSock::IN6_ADDR,
+                >(key.a.to_le_bytes()),
                 dwLocalScopeId: 0,
-                dwLocalPort: (key.pa as u32) << 8,
-                RemoteAddr: unsafe { std::mem::transmute::<[u8; 16], windows_sys::Win32::Networking::WinSock::IN6_ADDR>(key.b.to_le_bytes()) },
+                dwLocalPort: u32::from(key.pa.to_be()),
+                RemoteAddr: std::mem::transmute::<
+                    [u8; 16],
+                    windows_sys::Win32::Networking::WinSock::IN6_ADDR,
+                >(key.b.to_le_bytes()),
                 dwRemoteScopeId: 0,
-                dwRemotePort: (key.pb as u32) << 8,
+                dwRemotePort: u32::from(key.pb.to_be()),
             };
             GetPerTcp6ConnectionEStats(
                 &row,
@@ -138,9 +145,9 @@ fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
                     dwState: 0,
                 },
                 dwLocalAddr: u32::from_ne_bytes(key.a.to_le_bytes()[..4].try_into().ok()?),
-                dwLocalPort: (key.pa as u32) << 8,
+                dwLocalPort: u32::from(key.pa.to_be()),
                 dwRemoteAddr: u32::from_ne_bytes(key.b.to_le_bytes()[..4].try_into().ok()?),
-                dwRemotePort: (key.pb as u32) << 8,
+                dwRemotePort: u32::from(key.pb.to_be()),
             };
             GetPerTcpConnectionEStats(
                 &row,
@@ -165,11 +172,10 @@ fn conn_bytes(key: &ConnKey) -> Option<(u64, u64)> {
 }
 
 /// 采样线程每 tick:每 PID 的 TCP 速率(B/s)写入 app.tcp_bps
-pub fn tick(app: &tauri::AppHandle, interval_ms: u32) {
-    use tauri::Manager;
-    let secs = (interval_ms as f64 / 1000.0).max(0.001);
-    let state = app.state::<crate::AppState>();
-
+pub fn tick(state: &crate::AppState, dt_secs: f64) {
+    if crate::nettrace::active() || !state.ui_demand.visible() {
+        return;
+    }
     let mut totals: HashMap<ConnKey, (u64, u64)> = HashMap::new();
     let mut pids: HashMap<ConnKey, u32> = HashMap::new();
     for c in tcp_conns() {
@@ -186,9 +192,11 @@ pub fn tick(app: &tauri::AppHandle, interval_ms: u32) {
         let (pin, pout) = prev.get(k).copied().unwrap_or((*input, *output));
         let din = input.saturating_sub(pin);
         let dout = output.saturating_sub(pout);
-        let e = bps.entry(*pids.get(k).unwrap_or(&0)).or_insert((0u64, 0u64));
-        e.0 = e.0.saturating_add((din as f64 / secs) as u64);
-        e.1 = e.1.saturating_add((dout as f64 / secs) as u64);
+        let e = bps
+            .entry(*pids.get(k).unwrap_or(&0))
+            .or_insert((0u64, 0u64));
+        e.0 = e.0.saturating_add(crate::sampler::rate(din, dt_secs));
+        e.1 = e.1.saturating_add(crate::sampler::rate(dout, dt_secs));
     }
     *prev = totals;
 }

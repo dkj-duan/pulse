@@ -3,30 +3,26 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 const win = getCurrentWindow();
 
-// 交互控件上按下鼠标不触发拖拽
 function isInteractive(e: MouseEvent): boolean {
   const t = e.target as HTMLElement | null;
-  return !!t?.closest("button, input, select, textarea, a, .seg, .switch, .theme-seg");
+  return !!t?.closest(
+    "button, input, select, textarea, a, .seg, .switch, .theme-seg, [data-no-drag]"
+  );
 }
 
 function onMousedown(e: MouseEvent): void {
   if (e.button !== 0 || isInteractive(e)) return;
   e.preventDefault();
-  // 阻止冒泡到 document，避免 Tauri 注入的 drag-region 脚本重复触发
   e.stopPropagation();
-  win.startDragging();
+  void win.startDragging().catch(() => {});
 }
 
 function onDblclick(e: MouseEvent): void {
   if (isInteractive(e)) return;
   e.stopPropagation();
-  win.toggleMaximize();
+  void win.toggleMaximize().catch(() => {});
 }
 
-/**
- * v-drag-region：按下即可拖动窗口，双击切换最大化。
- * 不依赖 Tauri 注入脚本的 e.detail 判定，合成事件与真实点击都有效。
- */
 export const vDragRegion: Directive<HTMLElement> = {
   mounted(el) {
     el.addEventListener("mousedown", onMousedown);
@@ -38,16 +34,26 @@ export const vDragRegion: Directive<HTMLElement> = {
   },
 };
 
-/** v-widget-drag：悬浮窗专用，只拖动、不双击最大化 */
-export const vWidgetDrag: Directive<HTMLElement> = {
-  mounted(el) {
-    el.addEventListener("mousedown", (e) => {
+export const vWidgetDrag: Directive<HTMLElement, boolean | undefined> = {
+  mounted(el, binding) {
+    const handler = (e: MouseEvent) => {
       if (e.button !== 0) return;
-      const t = e.target as HTMLElement | null;
-      if (t?.closest("button")) return;
+      if ((el as HTMLElement & { __dragLocked?: boolean }).__dragLocked) return;
+      if (isInteractive(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      win.startDragging();
-    });
+      void win.startDragging().catch(() => {});
+    };
+    (el as HTMLElement & { __dragLocked?: boolean; __dragHandler?: (e: MouseEvent) => void }).__dragLocked =
+      Boolean(binding.value);
+    (el as HTMLElement & { __dragHandler?: (e: MouseEvent) => void }).__dragHandler = handler;
+    el.addEventListener("mousedown", handler);
+  },
+  updated(el, binding) {
+    (el as HTMLElement & { __dragLocked?: boolean }).__dragLocked = Boolean(binding.value);
+  },
+  unmounted(el) {
+    const h = (el as HTMLElement & { __dragHandler?: (e: MouseEvent) => void }).__dragHandler;
+    if (h) el.removeEventListener("mousedown", h);
   },
 };

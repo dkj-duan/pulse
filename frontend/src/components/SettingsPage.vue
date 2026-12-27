@@ -1,810 +1,629 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import type { AlertEntry, StaticInfo } from "../types";
-import { DEFAULT_ALERT_CONFIG, loadAlertConfig, loadWidgetCfg, saveAlertConfig, saveWidgetCfg, WIDGET_ITEMS } from "../store";
-import { setMode, theme, type ThemeMode } from "../theme";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { applyProfile, BAR_ITEM_CANDIDATES, PROFILES, settingsState, updateSettings, WIDGET_ITEMS } from "../store/settings";
+import { latest, staticInfo } from "../store/telemetry";
+import { pushToast } from "../store/toast";
+import { i18n, t } from "../i18n";
+import { fmtBytes } from "../utils";
+import type { AlertConfig, DataDirInfo, Locale, ThemeMode, UpdateMeta, WidgetMode } from "../types";
 import Seg from "./Seg.vue";
-import { i18n, setLocale as setUiLocale, t } from "../i18n";
 
-/* 采样频率（低功耗模式） */
-const SAMPLE_OPTIONS = computed(() => [
-  { value: 1000, label: t("set.sample.1s") },
-  { value: 2000, label: t("set.sample.2s") },
-  { value: 5000, label: t("set.sample.5s") },
-]);
-
-const LOCALE_OPTIONS = [
-  { value: "zh", label: "中文" },
-  { value: "en", label: "English" },
+const cfg = computed(() => settingsState.data);
+const autoProfile = computed(() => cfg.value.autoProfile);
+const gpus = computed(() => latest.value?.gpus ?? []);
+const gpuIndex = computed(() => gpus.value[cfg.value.selectedGpuIndex] ? cfg.value.selectedGpuIndex : 0);
+const widget = computed(() => cfg.value.widget);
+const alert = computed(() => cfg.value.alert);
+const zh = computed(() => i18n.locale === "zh");
+const sections = ["profile", "appearance", "widget", "alerts", "storage", "shortcuts"];
+const shortcuts = [
+  ["Ctrl+Alt+P", "set.hotkeyMain"], ["Ctrl+Alt+W", "set.hotkeyWidget"], ["Ctrl+K", "set.hotkeyCmd"],
 ];
-const sampleMs = ref(1000);
+const profilePaths = {
+  default: "M3 12h5l2-6 4 12 2-6h5",
+  gaming: "M8 7h8c4 0 5 7 5 10s-4 1-6-2H9c-2 3-6 5-6 2S4 7 8 7ZM7 11h4m-2-2v4m6-2h.1m2 2h.1",
+  battery: "M3 7h16v10H3zM22 10v4M6 10v4m3-4v4m3-4v4",
+  debug: "M16 10a6 6 0 1 1-12 0 6 6 0 1 1 12 0ZM15 15l6 6M7 10h2l1-2 1 4 1-2h1",
+};
+const intervals = [250, 500, 1000, 2000, 3000, 5000].map(value => ({
+  value, label: value < 1000 ? value + "ms" : value / 1000 + "s",
+}));
+const autoSwitches = [
+  ["fullscreenToGaming", "set.autoFullscreen"],
+  ["batteryToSaver", "set.autoBattery"],
+] as const;
+const restoreProfiles = computed(() => PROFILES.map(p => ({ value: p.id, label: t(p.labelKey) })));
+const idleOptions = computed(() => [
+  { value: 0, label: t("set.idleOff") },
+  { value: 30, label: "30s" },
+  { value: 60, label: "1m" },
+  { value: 180, label: "3m" },
+]);
+const locales: { value: Locale; label: string }[] = [
+  { value: "zh", label: "中文" }, { value: "en", label: "English" },
+];
+const themes = computed(() => (["auto", "light", "dark"] as ThemeMode[]).map(value => ({
+  value, label: t("set.theme." + value),
+})));
+const modes = computed(() => (["card", "pill", "bar"] as WidgetMode[]).map(value => ({
+  value, label: t("set.widgetMode." + value),
+})));
+const widgetSwitches = [
+  ["clickThrough", "set.widgetClickThrough"], ["locked", "set.widgetLocked"], ["showSpark", "set.widgetSpark"],
+] as const;
+const sliders = [
+  { key: "opacity", label: "set.widgetOpacity", min: 0.35, max: 1 },
+  { key: "fontScale", label: "set.widgetScale", min: 0.85, max: 1.2 },
+] as const;
 
-async function loadSampleConfig(): Promise<void> {
-  try {
-    const cfg = await invoke<{ intervalMs: number }>("get_sample_config");
-    sampleMs.value = cfg.intervalMs;
-  } catch {
-    sampleMs.value = 1000;
-  }
+const error = ref("");
+function report(e: unknown) { error.value = String(e); }
+function jump(section: string) {
+  document.getElementById("settings-" + section)?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function onSampleChange(v: number | string | boolean): Promise<void> {
-  const ms = typeof v === "number" ? v : 1000;
-  try {
-    sampleMs.value = await invoke<number>("set_sample_interval", { intervalMs: ms });
-  } catch {
-    /* 设置失败保持原值 */
-  }
+// 后端每次写入都会返回整份配置，串行提交避免旧响应覆盖新的操作。
+let writes = Promise.resolve();
+function enqueue(job: () => Promise<unknown>): Promise<void> {
+  writes = writes.then(async () => { await job(); }).catch(report);
+  return writes;
 }
-
-const autostart = ref(false);
-const dataDir = ref({ current: "", default: "" });
-const dataMessage = ref("");
-
-const widgetVisible = ref(false);
-const widgetCfg = reactive(loadWidgetCfg());
-const clickThrough = ref(false);
-
-async function toggleClickThrough(): Promise<void> {
-  const next = !clickThrough.value;
-  try {
-    await invoke("set_widget_click_through", { enabled: next });
-    clickThrough.value = next;
-  } catch (e) {
-    message.value = `${t("set.autostartFail")}${String(e)}`;
-    setTimeout(() => (message.value = ""), 3000);
-  }
+function save(patch: Parameters<typeof updateSettings>[0]) {
+  return enqueue(() => updateSettings(patch));
 }
-
-function saveWidgetDisplay(): void {
-  saveWidgetCfg({
-    items: [...widgetCfg.items],
-    showSpark: widgetCfg.showSpark,
-    opacity: widgetCfg.opacity,
-    fontScale: widgetCfg.fontScale,
+function switchProfile(profile: typeof PROFILES[number]) {
+  return enqueue(async () => {
+    await applyProfile(profile.id);
+    pushToast(t("profile.title") + " · " + t(profile.labelKey), { kind: "success", detail: t(profile.descKey) });
   });
 }
-
-function toggleWidgetItem(key: string): void {
-  const i = widgetCfg.items.indexOf(key);
-  if (i >= 0) widgetCfg.items.splice(i, 1);
-  else widgetCfg.items.push(key);
-  if (widgetCfg.items.length === 0) widgetCfg.items.push("cpu");
-  saveWidgetCfg({ items: [...widgetCfg.items] });
+async function selectGpu(e: Event) {
+  const select = e.target as HTMLSelectElement;
+  await save({ selectedGpuIndex: Number(select.value) });
+  select.value = String(gpuIndex.value);
 }
-const staticInfo = ref<StaticInfo | null>(null);
-const message = ref("");
 
-const alertCfg = reactive({ ...DEFAULT_ALERT_CONFIG });
-
-/* 应用内更新 */
-const UPDATE_ENDPOINT_KEY = "pulse-update-endpoint";
-const updateUrl = ref(localStorage.getItem(UPDATE_ENDPOINT_KEY) ?? "");
-const updateState = ref<"idle" | "checking" | "available" | "uptodate" | "downloading" | "error">("idle");
-const updateInfo = ref<{ version: string; notes: string } | null>(null);
-const updateProgress = ref(0);
-const updateError = ref("");
-
-async function checkUpdates(): Promise<void> {
-  if (updateState.value === "checking" || updateState.value === "downloading") return;
-  const endpoint = updateUrl.value.trim();
-  if (!endpoint) {
-    updateState.value = "error";
-    updateError.value = "请先填写更新源地址(latest.json 的完整 URL)";
+const itemGroups = [
+  { key: "items", label: "set.widgetItems", options: WIDGET_ITEMS, min: 1, max: WIDGET_ITEMS.length },
+  { key: "barItems", label: "set.widgetBarItems", options: BAR_ITEM_CANDIDATES, min: 2, max: 5 },
+] as const;
+type ItemGroup = typeof itemGroups[number];
+function itemDisabled(group: ItemGroup, key: string) {
+  const current = widget.value[group.key];
+  return current.includes(key) ? current.length <= group.min : current.length >= group.max;
+}
+function toggleItem(group: ItemGroup, key: string) {
+  return enqueue(async () => {
+    // 排队期间可能已有其他指标被勾选，按最新配置再次校验数量。
+    if (itemDisabled(group, key)) return;
+    const current = widget.value[group.key];
+    const items = current.includes(key) ? current.filter(k => k !== key) : [...current, key];
+    await updateSettings({ widget: { [group.key]: items } });
+  });
+}
+function saveHost(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const pingHost = input.value.trim();
+  if (!pingHost || /[\s/:]/.test(pingHost)) {
+    input.value = widget.value.pingHost;
+    error.value = zh.value ? "请输入 IPv4 地址或主机名" : "Enter an IPv4 address or hostname";
     return;
   }
-  localStorage.setItem(UPDATE_ENDPOINT_KEY, endpoint);
-  updateState.value = "checking";
-  updateError.value = "";
-  try {
-    const meta = await invoke<{ version: string; notes: string; currentVersion: string } | null>(
-      "check_updates",
-      { endpoint }
-    );
-    if (meta) {
-      updateInfo.value = { version: meta.version, notes: meta.notes };
-      updateState.value = "available";
-    } else {
-      updateInfo.value = null;
-      updateState.value = "uptodate";
+  input.value = pingHost;
+  void save({ widget: { pingHost } }).then(() => { input.value = widget.value.pingHost; });
+}
+
+type Slider = typeof sliders[number]["key"];
+const preview = ref<Partial<Record<Slider, number>>>({});
+const queuedSliders = new Set<Slider>();
+function slide(key: Slider, e: Event) {
+  preview.value[key] = (e.target as HTMLInputElement).valueAsNumber;
+  if (queuedSliders.has(key)) return;
+  queuedSliders.add(key);
+  void enqueue(async () => {
+    queuedSliders.delete(key);
+    const value = preview.value[key];
+    try {
+      await updateSettings({ widget: { [key]: value } });
+    } finally {
+      if (!queuedSliders.has(key)) delete preview.value[key];
     }
-  } catch (e) {
-    updateState.value = "error";
-    updateError.value = String(e);
-  }
-}
-
-const updateBtnLabel = computed(() =>
-  updateState.value === "downloading" ? `下载中 ${updateProgress.value}%` : "下载并安装"
-);
-
-async function installUpdate(): Promise<void> {
-  if (updateState.value !== "available") return;
-  updateState.value = "downloading";
-  updateProgress.value = 0;
-  try {
-    await invoke("install_update");
-    // 安装成功即重启,不会走到这里
-  } catch (e) {
-    updateState.value = "error";
-    updateError.value = String(e);
-  }
-}
-
-onMounted(() => {
-  void listen<{ downloaded: number; total: number | null }>("update-progress", (e) => {
-    const total = e.payload.total ?? 0;
-    updateProgress.value = total > 0 ? Math.min(100, Math.round((e.payload.downloaded / total) * 100)) : 0;
   });
-});
-
-/* 告警记录 */
-const alertLog = ref<AlertEntry[]>([]);
-
-async function loadAlertLog(): Promise<void> {
-  try {
-    alertLog.value = await invoke<AlertEntry[]>("get_alert_log", { limit: 50 });
-  } catch {
-    alertLog.value = [];
-  }
 }
 
-async function clearAlertLog(): Promise<void> {
-  try {
-    await invoke("clear_alert_log");
-    alertLog.value = [];
-  } catch {
-    /* 忽略 */
+const rules = [
+  { label: "set.alertCpu", enabled: "cpuEnabled", key: "cpuPct", unit: "%", max: 100 },
+  { label: "set.alertMem", enabled: "memEnabled", key: "memPct", unit: "%", max: 100 },
+  { label: "set.alertDisk", enabled: "diskEnabled", key: "diskFreeGb", unit: "GB", max: undefined },
+  { label: "set.alertGpuTemp", enabled: "gpuTempEnabled", key: "gpuTemp", unit: "°C", max: 150 },
+  { label: "set.alertNetDaily", enabled: "netDailyEnabled", key: "netDailyGb", unit: "GB", max: undefined },
+  { label: "set.alertProcCpu", enabled: "procCpuEnabled", key: "procCpuPct", unit: "%", max: 100 },
+] as const;
+type Threshold = typeof rules[number]["key"] | "cpuSecs";
+async function changeThreshold(key: Threshold, e: Event) {
+  const input = e.target as HTMLInputElement;
+  if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) {
+    report(input.validationMessage);
+  } else {
+    const patch: Partial<AlertConfig> = { [key]: input.valueAsNumber };
+    await save({ alert: patch });
   }
+  input.value = String(alert.value[key]);
 }
 
-function fmtLogTime(ts: number): string {
-  const d = new Date(ts);
-  const p = (n: number): string => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
-const THEME_OPTIONS = computed(() => [
-  { value: "auto" as ThemeMode, label: t("set.theme.auto") },
-  { value: "light" as ThemeMode, label: t("set.theme.light") },
-  { value: "dark" as ThemeMode, label: t("set.theme.dark") },
-]);
-
-onMounted(async () => {
-  void loadSampleConfig();
-  void loadAlertLog();
+const visible = ref<boolean>();
+const togglingWidget = ref(false);
+let widgetTimer: number;
+let visibilityId = 0;
+async function syncWidget() {
+  if (document.hidden || togglingWidget.value) return;
+  const id = ++visibilityId;
   try {
-    autostart.value = await invoke<boolean>("get_autostart");
-  } catch {
-    autostart.value = false;
-  }
-  try {
-    widgetVisible.value = await invoke<boolean>("is_widget_visible");
-  } catch {
-    widgetVisible.value = false;
-  }
-  try {
-    clickThrough.value = await invoke<boolean>("is_widget_click_through");
-  } catch {
-    clickThrough.value = false;
-  }
-  try {
-    staticInfo.value = await invoke<StaticInfo>("get_system_static");
-  } catch {
-    staticInfo.value = null;
-  }
-  try {
-    dataDir.value = await invoke("get_data_dir");
-  } catch {
-    dataDir.value = { current: "", default: "" };
-  }
-  Object.assign(alertCfg, loadAlertConfig());
-});
-
-async function chooseDataDir(): Promise<void> {
-  try {
-    const sel = await open({
-      directory: true,
-      multiple: false,
-      title: "选择数据存储位置",
-    });
-    if (typeof sel !== "string" || !sel) return;
-    const p = await invoke<string>("set_data_dir", { path: sel });
-    dataDir.value = { ...dataDir.value, current: p };
-    dataMessage.value = "✓ 已迁移历史数据并启用新位置";
+    const value = await invoke<boolean>("is_widget_visible");
+    if (id === visibilityId) visible.value = value;
   } catch (e) {
-    dataMessage.value = `✗ ${String(e)}`;
+    if (visible.value == null) report(e);
   }
-  setTimeout(() => (dataMessage.value = ""), 5000);
 }
-
-async function toggleAutostart(): Promise<void> {
-  const next = !autostart.value;
-  try {
-    await invoke("set_autostart", { enabled: next });
-    autostart.value = next;
-    message.value = next ? t("set.autostartOn") : t("set.autostartOff");
-  } catch (e) {
-    message.value = `${t("set.autostartFail")}${String(e)}`;
-  }
-  setTimeout(() => (message.value = ""), 3000);
-}
-
-async function toggleWidget(): Promise<void> {
-  const next = !widgetVisible.value;
+async function toggleWidget() {
+  const next = !visible.value;
+  visibilityId++;
+  togglingWidget.value = true;
   try {
     await invoke("set_widget_visible", { visible: next });
-    widgetVisible.value = next;
+    visible.value = next;
   } catch (e) {
-    message.value = `${t("set.autostartFail")}${String(e)}`;
-    setTimeout(() => (message.value = ""), 3000);
+    report(e);
+  } finally {
+    togglingWidget.value = false;
+  }
+}
+const autostart = ref<boolean>();
+const starting = ref(false);
+async function toggleAutostart() {
+  const enabled = !autostart.value;
+  starting.value = true;
+  try {
+    await invoke("set_autostart", { enabled });
+    autostart.value = enabled;
+  } catch (e) {
+    report(e);
+  } finally {
+    starting.value = false;
+  }
+}
+const dir = ref<DataDirInfo>();
+const migrating = ref(false);
+async function migrate() {
+  migrating.value = true;
+  try {
+    const path = await open({ directory: true, multiple: false, title: t("set.changeDir") });
+    if (!path || path === dir.value?.current) return;
+    await enqueue(async () => {
+      const current = await invoke<string>("set_data_dir", { path });
+      dir.value = { current, default: dir.value?.default ?? "" };
+      pushToast(zh.value ? "数据目录已迁移" : "Data directory moved", { kind: "success", detail: current });
+    });
+  } catch (e) {
+    report(e);
+  } finally {
+    migrating.value = false;
   }
 }
 
-function updateAlert(): void {
-  saveAlertConfig({ ...alertCfg });
+const exporting = ref(false);
+async function exportReport() {
+  if (exporting.value) return;
+  exporting.value = true;
+  try {
+    const path = await saveDialog({
+      title: t("cmd.exportHtml"),
+      defaultPath: `pulse-report-${new Date().toLocaleDateString("sv-SE")}.html`,
+      filters: [{ name: "HTML", extensions: ["html"] }],
+    });
+    if (!path) return;
+    await writes;
+    await invoke("export_diagnostic_report", { path, format: "html" });
+    pushToast(t("hist.reportSaved"), { kind: "success", detail: path });
+  } catch (e) {
+    pushToast(String(e), { kind: "error" });
+  } finally {
+    exporting.value = false;
+  }
 }
+
+const endpoint = ref(cfg.value.updateEndpoint);
+const update = ref<UpdateMeta | null>(null);
+const checking = ref(false);
+const current = ref(false);
+const installing = ref(false);
+const downloaded = ref(0);
+const total = ref(0);
+const progress = computed(() => total.value ? Math.min(100, Math.floor(downloaded.value / total.value * 100)) : 0);
+watch(() => cfg.value.updateEndpoint, value => { endpoint.value = value; });
+watch(endpoint, () => {
+  update.value = null;
+  current.value = false;
+});
+function saveEndpoint() {
+  endpoint.value = endpoint.value.trim();
+  if (endpoint.value === cfg.value.updateEndpoint) return;
+  return save({ updateEndpoint: endpoint.value });
+}
+async function checkUpdates() {
+  if (!endpoint.value.trim() || installing.value || checking.value) return;
+  checking.value = true;
+  current.value = false;
+  update.value = null;
+  try {
+    await writes;
+    const url = endpoint.value.trim();
+    if (url !== cfg.value.updateEndpoint) await saveEndpoint();
+    if (url !== cfg.value.updateEndpoint) return;
+    const meta = await invoke<UpdateMeta | null>("check_updates", { endpoint: url });
+    if (endpoint.value !== url) return;
+    update.value = meta;
+    current.value = !meta;
+  } catch (e) {
+    report(e);
+  } finally {
+    checking.value = false;
+  }
+}
+
+let unlisten: UnlistenFn | undefined;
+async function install() {
+  if (!update.value || installing.value) return;
+  installing.value = true;
+  downloaded.value = total.value = 0;
+  try {
+    unlisten = await listen<{ downloaded: number; total: number | null }>("update-progress", ({ payload }) => {
+      // updater.rs 的 downloaded 是本次回调的分块字节数。
+      downloaded.value += payload.downloaded;
+      total.value = payload.total ?? total.value;
+    });
+    await invoke("install_update");
+  } catch (e) {
+    report(e);
+  } finally {
+    unlisten?.();
+    unlisten = undefined;
+    installing.value = false;
+    update.value = null;
+  }
+}
+onMounted(() => {
+  void invoke<boolean>("get_autostart").then(v => { autostart.value = v; }).catch(report);
+  void invoke<DataDirInfo>("get_data_dir").then(v => { dir.value = v; }).catch(report);
+  void syncWidget();
+  widgetTimer = window.setInterval(syncWidget, 2000);
+  document.addEventListener("visibilitychange", syncWidget);
+});
+onBeforeUnmount(() => {
+  visibilityId++;
+  window.clearInterval(widgetTimer);
+  document.removeEventListener("visibilitychange", syncWidget);
+  unlisten?.();
+  unlisten = undefined;
+});
 </script>
 
 <template>
   <div class="page rise">
     <header class="toolbar">
       <h1>{{ t("set.title") }}</h1>
-      <span class="t-sub">{{ t("set.sub") }}</span>
+      <nav>
+        <button v-for="section in sections" :key="section" class="btn ghost" @click="jump(section)">
+          {{ t("set.sec." + section) }}
+        </button>
+      </nav>
+      <div v-if="error" class="err-banner" role="alert">
+        {{ error }} <button class="btn" @click="error = ''">{{ t("common.close") }}</button>
+      </div>
     </header>
-
-    <section class="group">
-      <h3 class="group-title">{{ t("set.group.appearance") }}</h3>
-      <div class="panel">
+    <div class="page-body rise">
+      <section id="settings-profile" class="card">
+        <h2>{{ t("set.sec.profile") }}</h2>
+        <div class="profiles">
+          <button v-for="p in PROFILES" :key="p.id" class="profile" :aria-pressed="cfg.activeProfile === p.id"
+            @click="switchProfile(p)">
+            <span>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path :d="profilePaths[p.id]" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              {{ t(p.labelKey) }}
+              <i v-if="cfg.activeProfile === p.id">✓</i>
+            </span>
+            <small class="mono">{{ t(p.descKey) }}</small>
+          </button>
+        </div>
         <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.theme") }}</div>
-            <div class="row-desc">{{ t("set.themeDesc") }}</div>
-          </div>
-          <Seg
-            :model-value="theme.mode"
-            :options="THEME_OPTIONS"
-            @update:model-value="setMode"
-          />
+          <div>{{ t("set.interval") }}<small>{{ t("set.intervalHint") }}</small></div>
+          <Seg class="mono" :model-value="cfg.sampleIntervalMs" :options="intervals"
+            @update:model-value="save({ sampleIntervalMs: $event })" />
         </div>
-        <div class="row row-sep">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.lang") }}</div>
-            <div class="row-desc">{{ t("set.langDesc") }}</div>
+        <label v-if="gpus.length > 1" class="row">
+          {{ t("set.selectedGpu") }}
+          <select class="search gpu" :value="gpuIndex" @change="selectGpu">
+            <option v-for="(gpu, index) in gpus" :key="index" :value="index">GPU {{ index }} · {{ gpu.name }}</option>
+          </select>
+        </label>
+        <div class="auto-panel">
+          <div class="row">
+            <div>{{ t("set.autoProfile") }}<small>{{ t("set.autoProfileHint") }}</small></div>
+            <button class="switch" :class="{ on: autoProfile.enabled }" role="switch"
+              :aria-label="t('set.autoProfile')" :aria-checked="autoProfile.enabled"
+              @click="save({ autoProfile: { enabled: !autoProfile.enabled } })">
+              <span class="knob"></span>
+            </button>
           </div>
-          <Seg :model-value="i18n.locale" :options="LOCALE_OPTIONS" @update:model-value="(v) => setUiLocale(v === 'en' ? 'en' : 'zh')" />
-        </div>
-        <div class="row row-sep">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.widget") }}</div>
-            <div class="row-desc">{{ t("set.widgetDesc") }}</div>
-            <div v-if="widgetVisible" class="widget-items">
-              <button
-                v-for="it in WIDGET_ITEMS"
-                :key="it.key"
-                class="chip"
-                :class="{ on: widgetCfg.items.includes(it.key) }"
-                @click="toggleWidgetItem(it.key)"
-              >
-                {{ t(`w.item.${it.key}`) }}
-              </button>
-            </div>
-            <div v-if="widgetVisible && widgetCfg.items.includes('ping')" class="ping-target">
-              延迟测试目标
-              <input
-                v-model.trim="widgetCfg.pingHost"
-                type="text"
-                placeholder="223.5.5.5"
-                @change="saveWidgetCfg({ items: [...widgetCfg.items], pingHost: widgetCfg.pingHost })"
-              />
-            </div>
-            <div v-if="widgetVisible" class="widget-display">
-              <div class="wd-row">
-                <span class="wd-label">{{ t("set.spark") }}</span>
-                <button class="switch" :class="{ on: widgetCfg.showSpark }" @click="widgetCfg.showSpark = !widgetCfg.showSpark; saveWidgetDisplay()">
-                  <span class="knob"></span>
-                </button>
-              </div>
-              <div class="wd-row">
-                <span class="wd-label">{{ t("set.opacity") }}</span>
-                <input
-                  type="range"
-                  min="30"
-                  max="100"
-                  :value="Math.round((widgetCfg.opacity ?? 0.82) * 100)"
-                  @change="widgetCfg.opacity = Number(($event.target as HTMLInputElement).value) / 100; saveWidgetDisplay()"
-                />
-                <span class="wd-val mono">{{ Math.round((widgetCfg.opacity ?? 0.82) * 100) }}%</span>
-              </div>
-              <div class="wd-row">
-                <span class="wd-label">{{ t("set.fontScale") }}</span>
-                <Seg
-                  :model-value="widgetCfg.fontScale ?? 1"
-                  :options="[
-                    { value: 0.9, label: t('set.fontSmall') },
-                    { value: 1, label: t('set.fontStd') },
-                    { value: 1.15, label: t('set.fontBig') },
-                  ]"
-                  @update:model-value="widgetCfg.fontScale = Number($event); saveWidgetDisplay()"
-                />
-              </div>
-              <div class="wd-row">
-                <span class="wd-label">{{ t("set.clickThrough") }}</span>
-                <button class="switch" :class="{ on: clickThrough }" @click="toggleClickThrough">
+          <fieldset :disabled="!autoProfile.enabled" :aria-label="t('set.autoProfile')">
+            <div class="split">
+              <div v-for="[key, label] in autoSwitches" :key="key" class="row">
+                {{ t(label) }}
+                <button class="switch" :class="{ on: autoProfile[key] }" role="switch" :aria-label="t(label)"
+                  :aria-checked="autoProfile[key]" @click="save({ autoProfile: { [key]: !autoProfile[key] } })">
                   <span class="knob"></span>
                 </button>
               </div>
             </div>
-          </div>
-          <button class="switch" :class="{ on: widgetVisible }" @click="toggleWidget">
-            <span class="knob"></span>
-          </button>
+            <div class="row">
+              {{ t("set.autoRestore") }}
+              <Seg :model-value="autoProfile.restoreProfile" :options="restoreProfiles"
+                @update:model-value="save({ autoProfile: { restoreProfile: $event } })" />
+            </div>
+          </fieldset>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="group">
-      <h3 class="group-title">{{ t("set.group.alerts") }}</h3>
-      <div class="panel">
+      <section id="settings-appearance" class="card">
+        <h2>{{ t("set.sec.appearance") }}</h2>
+        <div class="split">
+          <div class="row">
+            {{ t("set.theme") }}
+            <Seg :model-value="cfg.themeMode" :options="themes" @update:model-value="save({ themeMode: $event })" />
+          </div>
+          <div class="row">
+            {{ t("set.lang") }}
+            <Seg :model-value="cfg.locale" :options="locales" @update:model-value="save({ locale: $event })" />
+          </div>
+        </div>
+      </section>
+
+      <section id="settings-widget" class="card">
+        <h2>{{ t("set.sec.widget") }}</h2>
         <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.alertEnabled") }}</div>
-            <div class="row-desc">{{ t("set.alertEnabledDesc") }}</div>
-          </div>
-          <button class="switch" :class="{ on: alertCfg.enabled }" @click="alertCfg.enabled = !alertCfg.enabled; updateAlert()">
+          {{ t("set.widgetShow") }}
+          <button class="switch" :class="{ on: visible }" role="switch" :aria-label="t('set.widgetShow')"
+            :aria-checked="!!visible" :disabled="togglingWidget || visible == null" @click="toggleWidget">
             <span class="knob"></span>
           </button>
         </div>
-        <template v-if="alertCfg.enabled">
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.cpu") }}</div>
-              <div class="rule-inputs">
-                <label>超过 <input v-model.number="alertCfg.cpuPct" type="number" min="1" max="100" @change="updateAlert" /> %，持续
-                  <input v-model.number="alertCfg.cpuSecs" type="number" min="1" max="600" @change="updateAlert" /> 秒</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.cpuEnabled }" @click="alertCfg.cpuEnabled = !alertCfg.cpuEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
+        <div class="row">
+          {{ t("set.widgetMode") }}
+          <Seg :model-value="widget.mode" :options="modes" @update:model-value="save({ widget: { mode: $event } })" />
+        </div>
+        <div class="switches">
+          <div v-for="[key, label] in widgetSwitches" :key="key" class="row">
+            {{ t(label) }}
+            <button class="switch" :class="{ on: widget[key] }" role="switch" :aria-checked="widget[key]" :aria-label="t(label)"
+              @click="save({ widget: { [key]: !widget[key] } })"><span class="knob"></span></button>
           </div>
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.mem") }}</div>
-              <div class="rule-inputs">
-                <label>超过 <input v-model.number="alertCfg.memPct" type="number" min="1" max="100" @change="updateAlert" /> %</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.memEnabled }" @click="alertCfg.memEnabled = !alertCfg.memEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
-          </div>
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.disk") }}</div>
-              <div class="rule-inputs">
-                <label>任一分区剩余少于 <input v-model.number="alertCfg.diskFreeGb" type="number" min="1" max="500" @change="updateAlert" /> GB</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.diskEnabled }" @click="alertCfg.diskEnabled = !alertCfg.diskEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
-          </div>
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.gpuTemp") }}</div>
-              <div class="rule-inputs">
-                <label>超过 <input v-model.number="alertCfg.gpuTemp" type="number" min="40" max="120" @change="updateAlert" /> °C</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.gpuTempEnabled }" @click="alertCfg.gpuTempEnabled = !alertCfg.gpuTempEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
-          </div>
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.netDaily") }}</div>
-              <div class="rule-inputs">
-                <label>当日累计收发超过 <input v-model.number="alertCfg.netDailyGb" type="number" min="1" max="1000" @change="updateAlert" /> GB</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.netDailyEnabled }" @click="alertCfg.netDailyEnabled = !alertCfg.netDailyEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
-          </div>
-          <div class="row row-sep">
-            <div class="row-text">
-              <div class="row-title">{{ t("set.rule.procCpu") }}</div>
-              <div class="rule-inputs">
-                <label>任一进程超过 <input v-model.number="alertCfg.procCpuPct" type="number" min="10" max="100" @change="updateAlert" /> %</label>
-              </div>
-            </div>
-            <button class="switch" :class="{ on: alertCfg.procCpuEnabled }" @click="alertCfg.procCpuEnabled = !alertCfg.procCpuEnabled; updateAlert()">
-              <span class="knob"></span>
-            </button>
-          </div>
-        </template>
-      </div>
-    </section>
-
-    <section class="group">
-      <h3 class="group-title">{{ t("set.group.alertLog") }}</h3>
-      <div class="panel">
-        <div class="log-head">
-          <span class="row-desc">{{ t("set.logKeep") }}</span>
-          <span class="log-actions">
-            <button class="btn" @click="loadAlertLog">{{ t("common.refresh") }}</button>
-            <button class="btn" @click="clearAlertLog">{{ t("common.clear") }}</button>
+        </div>
+        <small v-if="widget.clickThrough">{{ t("set.widgetClickThroughHint") }}</small>
+        <div class="split">
+          <label v-for="s in sliders" :key="s.key" class="row">
+            {{ t(s.label) }}
+            <input type="range" :min="s.min" :max="s.max" step="0.01" :value="preview[s.key] ?? widget[s.key]"
+              @input="slide(s.key, $event)" />
+            <output class="mono">{{ Math.round((preview[s.key] ?? widget[s.key]) * 100) }}%</output>
+          </label>
+        </div>
+        <small class="wheel-hint">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+            <rect x="3.5" y="1" width="9" height="14" rx="4.5" /><path d="M8 4v3" />
+          </svg>
+          {{ t("set.widgetWheelHint") }}
+        </small>
+        <label class="row">
+          {{ t("set.widgetPingHost") }}
+          <input class="search mono" :value="widget.pingHost" @change="saveHost" @keydown.enter="($event.target as HTMLInputElement).blur()" />
+        </label>
+        <div v-for="group in itemGroups" :key="group.key" class="item-group" role="group" :aria-label="t(group.label)">
+          {{ t(group.label) }}
+          <span v-if="group.key === 'barItems'" class="badge mono" :class="{ accent: widget.mode === 'bar' }" aria-live="polite">
+            {{ widget.barItems.length }} / {{ group.max }}
           </span>
-        </div>
-        <div v-if="alertLog.length" class="alert-list">
-          <div v-for="a in alertLog" :key="a.ts" class="alert-item">
-            <span class="a-time mono">{{ fmtLogTime(a.ts) }}</span>
-            <span class="a-msg" :title="a.message">{{ a.message }}</span>
+          <div class="chips">
+            <button v-for="item in group.options" :key="item.key" class="btn"
+              :aria-pressed="widget[group.key].includes(item.key)"
+              :disabled="itemDisabled(group, item.key)"
+              :title="itemDisabled(group, item.key) && group.key === 'barItems' ? t(group.label) : undefined"
+              @click="toggleItem(group, item.key)">
+              <span v-if="group.key === 'barItems' && widget.barItems.includes(item.key)" aria-hidden="true" class="mono">
+                {{ widget.barItems.indexOf(item.key) + 1 }}
+              </span>
+              <span v-else aria-hidden="true">{{ widget[group.key].includes(item.key) ? "✓" : "+" }}</span>
+              {{ t(item.labelKey) }}
+            </button>
           </div>
         </div>
-        <div v-else class="log-none">{{ t("set.logEmpty") }}</div>
-      </div>
-    </section>
+      </section>
 
-    <section class="group">
-      <h3 class="group-title">{{ t("set.group.general") }}</h3>
-      <div class="panel">
+      <section id="settings-alerts" class="card">
+        <h2>{{ t("set.sec.alerts") }}</h2>
         <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.autostart") }}</div>
-            <div class="row-desc">{{ t("set.autostartDesc") }}</div>
-          </div>
-          <button class="switch" :class="{ on: autostart }" @click="toggleAutostart">
+          {{ t("set.alertMaster") }}
+          <button class="switch" :class="{ on: alert.enabled }" role="switch" :aria-checked="alert.enabled"
+            :aria-label="t('set.alertMaster')" @click="save({ alert: { enabled: !alert.enabled } })">
             <span class="knob"></span>
           </button>
         </div>
-        <div v-if="message" class="message">{{ message }}</div>
-      </div>
-      <div class="panel">
-        <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.sample") }}</div>
-            <div class="row-desc">{{ t("set.sampleDesc") }}</div>
-          </div>
-          <Seg
-            :model-value="sampleMs"
-            :options="SAMPLE_OPTIONS"
-            @update:model-value="onSampleChange"
-          />
-        </div>
-        <div class="row row-sep">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.hotkeys") }}</div>
-            <div class="row-desc">{{ t("set.hotkeysDesc") }}</div>
-          </div>
-        </div>
-      </div>
-      <div class="panel">
-        <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.dataDir") }}</div>
-            <div class="mono-path" :title="dataDir.current">{{ dataDir.current || "—" }}</div>
-            <div class="row-desc">{{ t("set.dataDirDesc") }}</div>
-            <div v-if="dataMessage" class="message">{{ dataMessage }}</div>
-          </div>
-          <button class="btn" @click="chooseDataDir">{{ t("set.dataDirPick") }}</button>
-        </div>
-      </div>
-      <div class="panel">
-        <div class="row">
-          <div class="row-text">
-            <div class="row-title">{{ t("set.tray") }}</div>
-            <div class="row-desc">
-              {{ t("set.trayDesc1") }}<br />
-              {{ t("set.trayDesc2") }}
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="group">
-      <h3 class="group-title">{{ t("set.group.about") }}</h3>
-      <div class="panel">
-        <div class="row">
-          <div class="row-text">
-            <div class="row-title">检查更新</div>
-            <div class="row-desc">{{ t("up.endpointDesc") }}</div>
-            <div class="update-row">
-              <input
-                v-model="updateUrl"
-                type="text"
-                class="mono"
-                :placeholder="t('up.endpointPh')"
-              />
-              <button class="btn" :disabled="updateState === 'checking' || updateState === 'downloading'" @click="checkUpdates">
-                {{ updateState === "checking" ? t("up.checking") : t("up.check") }}
+        <div class="rules">
+          <div v-for="r in rules" :key="r.key" class="rule">
+            <div class="row">
+              {{ t(r.label) }}
+              <button class="switch" :class="{ on: alert[r.enabled] }" role="switch" :aria-checked="alert[r.enabled]"
+                :aria-label="t(r.label)" @click="save({ alert: { [r.enabled]: !alert[r.enabled] } })">
+                <span class="knob"></span>
               </button>
             </div>
-            <div v-if="updateState === 'uptodate'" class="update-state ok">{{ t("up.uptodate") }}</div>
-            <div v-else-if="updateState === 'available'" class="update-state ok">
-              {{ t("up.found", { v: updateInfo?.version ?? "" }) }}
-              <span v-if="updateInfo?.notes" class="update-notes">{{ updateInfo.notes }}</span>
-              <button class="btn" @click="installUpdate">{{ updateBtnLabel }}</button>
+            <div class="thresholds mono">
+              <label>
+                {{ r.key === "diskFreeGb" ? "≤" : "≥" }}
+                <input class="search mono" type="number" required :aria-label="t(r.label)" :value="alert[r.key]"
+                  :step="r.key === 'gpuTemp' ? 1 : 'any'" :max="r.max" :min="r.key === 'gpuTemp' ? 1 : 0.01"
+                  @change="changeThreshold(r.key, $event)" />
+                {{ r.unit }}
+              </label>
+              <label v-if="r.key === 'cpuPct'">
+                {{ zh ? "持续" : "for" }}
+                <input type="number" class="search mono" required min="1" step="1" :value="alert.cpuSecs"
+                  @change="changeThreshold('cpuSecs', $event)" />s
+              </label>
             </div>
-            <div v-else-if="updateState === 'error'" class="update-state err">{{ updateError }}</div>
           </div>
         </div>
-      </div>
-      <div class="panel">
-        <div class="kv"><span>{{ t("set.about.appName") }}</span><b>Pulse · 系统监控</b></div>
-        <div class="kv"><span>{{ t("set.about.version") }}</span><b>{{ staticInfo?.appVersion ?? "0.1.0" }}</b></div>
-        <div class="kv"><span>{{ t("set.about.stack") }}</span><b>{{ t("set.about.stackValue") }}</b></div>
-        <div class="kv"><span>{{ t("set.about.source") }}</span><b>{{ t("set.about.sourceValue") }}</b></div>
-      </div>
-      <p class="note">{{ t("set.about.note") }}</p>
-    </section>
+      </section>
+
+      <section id="settings-storage" class="card">
+        <h2>{{ t("set.sec.storage") }}</h2>
+        <div class="row">
+          <div>{{ t("set.trayDynamic") }}<small>{{ t("set.trayDynamicHint") }}</small></div>
+          <button class="switch" :class="{ on: cfg.trayDynamicIcon }" role="switch" :aria-label="t('set.trayDynamic')"
+            :aria-checked="cfg.trayDynamicIcon" @click="save({ trayDynamicIcon: !cfg.trayDynamicIcon })">
+            <span class="knob"></span>
+          </button>
+        </div>
+        <div class="row">
+          <div>{{ t("set.idleDestroy") }}<small>{{ t("set.idleDestroyHint") }}</small></div>
+          <Seg :model-value="cfg.idleDestroyMainSecs" :options="idleOptions"
+            @update:model-value="save({ idleDestroyMainSecs: $event })" />
+        </div>
+        <div class="row">
+          <div>{{ t("set.autostart") }}<small>{{ t("set.autostartHint") }}</small></div>
+          <button class="switch" :class="{ on: autostart }" role="switch" :aria-label="t('set.autostart')"
+            :aria-checked="!!autostart" :disabled="starting || autostart == null" @click="toggleAutostart">
+            <span class="knob"></span>
+          </button>
+        </div>
+        <div class="row">
+          <div class="path">{{ t("set.dataDir") }}
+            <small class="mono selectable">{{ dir?.current || "—" }}</small>
+          </div>
+          <button class="btn" :disabled="exporting || migrating || !dir" @click="migrate">{{ migrating ? "…" : t("set.changeDir") }}</button>
+          <button class="btn report" :disabled="exporting || migrating" :aria-busy="exporting" @click="exportReport">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path v-if="exporting" class="spin-fan" d="M8 2a6 6 0 1 1-6 6" />
+              <path v-else d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4" />
+            </svg>
+            {{ t("cmd.exportHtml") }}
+          </button>
+        </div>
+      </section>
+
+      <section id="settings-shortcuts" class="card">
+        <h2>
+          {{ t("set.sec.shortcuts") }}
+          <span v-if="staticInfo" class="badge mono">Pulse v{{ staticInfo.appVersion }}</span>
+          <span v-if="staticInfo" class="badge" :class="{ green: staticInfo.isAdmin }">
+            {{ t(staticInfo.isAdmin ? "common.admin" : "common.standard") }}
+          </span>
+        </h2>
+        <div v-for="[key, label] in shortcuts" :key="key" class="row">
+          {{ t(label) }} <kbd class="kbd mono">{{ key }}</kbd>
+        </div>
+        <form class="row" @submit.prevent="checkUpdates">
+          <label for="endpoint">{{ t("set.updateEndpoint") }}</label>
+          <input id="endpoint" v-model="endpoint" class="search mono" type="url" placeholder="https://…/latest.json"
+            :disabled="checking || installing" @change="saveEndpoint" />
+          <button class="btn" :disabled="!endpoint.trim() || checking || installing">{{ checking ? "…" : t("set.checkUpdate") }}</button>
+        </form>
+        <div v-if="current" class="badge green" role="status">{{ t("set.upToDate") }}</div>
+        <div v-if="update" class="update">
+          <div class="row">
+            <strong class="mono">v{{ update.currentVersion }} → v{{ update.version }}</strong>
+            <span v-if="installing" class="mono">{{ total ? progress + "%" : fmtBytes(downloaded) }}</span>
+            <button class="btn primary" :disabled="installing" @click="install">{{ t("set.installUpdate") }}</button>
+          </div>
+          <div v-if="installing" class="bar-track" role="progressbar" :aria-valuenow="total ? progress : undefined">
+            <div class="bar-fill" :class="{ unknown: !total }" :style="{ width: (total ? progress : 30) + '%' }"></div>
+          </div>
+          <p v-if="update.notes" class="selectable">{{ update.notes }}</p>
+          <small>{{ zh ? "安装完成后 Pulse 将自动重启。" : "Pulse restarts after installation." }}</small>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.group {
-  margin-bottom: 18px;
+.toolbar { flex-wrap: wrap; gap: 6px 12px; }
+nav { display: flex; flex-wrap: wrap; margin-left: auto; gap: 2px; }
+nav .btn { font-size: 11px; padding: 4px 7px; }
+.err-banner { margin: 0; width: 100%; overflow-wrap: anywhere; }
+.page-body { display: grid; gap: 12px; max-width: 1250px; margin: auto; }
+section { scroll-margin-top: 86px; font-size: 12.5px; }
+h2 { margin: 0 0 6px; display: flex; gap: 9px; align-items: center; font-weight: 600; font-size: 14px; }
+small { display: block; font-size: 11px; color: var(--text-2); margin-top: 5px; line-height: 1.45; }
+.profiles, .split, .switches, .rules { display: grid; gap: 10px; }
+.profiles { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 12px 0; }
+.profile { background: var(--bg-inset); border: 1px solid var(--line); border-radius: 7px; color: var(--text-1); font: inherit; text-align: left; padding: 12px; transition: background var(--t-fast), border-color var(--t-fast), transform var(--t-fast) var(--ease); }
+.profile:hover { border-color: var(--line-strong); }
+.profile:active { transform: scale(0.97); }
+.profile span { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.profile svg { width: 18px; height: 18px; }
+.profile i { font-style: normal; margin-left: auto; }
+.profile small { min-height: 2.9em; margin-top: 8px; }
+.profile[aria-pressed="true"], .chips .btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.auto-panel { padding: 0 12px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-inset); }
+.auto-panel fieldset { border: 0; margin: 0; padding: 0; min-width: 0; transition: opacity var(--t-med) var(--ease); }
+.auto-panel fieldset:disabled { opacity: 0.55; }
+.auto-panel .switch:disabled { opacity: 1; }
+.gpu { max-width: 65%; text-overflow: ellipsis; }
+.split, .rules { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.switches { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.split, .switches { gap: 30px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; }
+.row:last-child { padding-bottom: 3px; }
+.row + .row, .switches, .split, .item-group, .split + .row { border-top: 1px solid var(--line); }
+.split .row, .switches .row { border: none; padding: 11px 0; }
+.row > div:first-child { margin-right: auto; }
+.search.mono { font-family: var(--font-mono); }
+input[type="range"] { accent-color: var(--accent); min-width: 60px; flex: 1; max-width: 220px; margin-left: auto; }
+output { width: 4ch; text-align: right; }
+.wheel-hint { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; }
+.wheel-hint svg, .report { color: var(--accent); }
+.item-group { padding-top: 12px; }
+.item-group + .item-group { margin-top: 14px; }
+.item-group .badge { margin-left: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+.chips .btn:disabled[aria-pressed="true"] { opacity: 1; }
+.chips .btn:disabled[aria-pressed="false"] { color: var(--text-2); cursor: not-allowed; }
+.chips span { display: inline-block; width: 10px; }
+@media (prefers-reduced-motion: no-preference) {
+  .profile i, .chips [aria-pressed="true"] span { animation: picked var(--t-med) var(--ease); }
+  @keyframes picked { from { opacity: 0; transform: scale(0.6); } }
 }
-.group-title {
-  margin: 0 2px 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 1px;
-  color: var(--text-3);
-}
-.panel {
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 2px 14px;
-  margin-bottom: 8px;
-}
-.row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 11px 0;
-}
-.row-sep {
-  border-top: 1px solid var(--line);
-}
-.rule-inputs {
-  margin-top: 4px;
-  font-size: 11.5px;
-  color: var(--text-2);
-}
-.rule-inputs input {
-  width: 52px;
-  background: var(--bg-inset);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text-1);
-  font-size: 11.5px;
-  font-family: var(--font-mono);
-  padding: 3px 6px;
-  text-align: right;
-  outline: none;
-}
-.rule-inputs input:focus {
-  border-color: var(--accent);
-  background: var(--bg-panel);
-}
-.widget-items {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 9px;
-}
-.chip {
-  border: 1px solid var(--line);
-  background: var(--bg-inset);
-  color: var(--text-2);
-  font-size: 11px;
-  font-family: inherit;
-  border-radius: 4px;
-  padding: 3px 10px;
-  cursor: default;
-  transition: color var(--t-fast), border-color var(--t-fast), background var(--t-fast);
-}
-.chip:hover {
-  border-color: var(--line-strong);
-  color: var(--text-1);
-}
-.chip.on {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
-  color: var(--accent);
-  font-weight: 600;
-}
-.ping-target {
-  margin-top: 9px;
-  font-size: 11.5px;
-  color: var(--text-2);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.ping-target input {
-  width: 130px;
-  background: var(--bg-inset);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text-1);
-  font-size: 11.5px;
-  font-family: var(--font-mono);
-  padding: 3px 8px;
-  outline: none;
-}
-.ping-target input:focus {
-  border-color: var(--accent);
-  background: var(--bg-panel);
-}
-.widget-display {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-.wd-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 11.5px;
-  color: var(--text-2);
-}
-.wd-label {
-  flex: 0 0 92px;
-}
-.wd-row input[type="range"] {
-  flex: 1;
-  accent-color: var(--accent);
-}
-.wd-val {
-  flex: 0 0 42px;
-  text-align: right;
-  color: var(--text-1);
-}
-.row-text {
-  min-width: 0;
-}
-.row-title {
-  font-size: 12.5px;
-  font-weight: 500;
-}
-.mono-path {
-  margin-top: 5px;
-  font-size: 11px;
-  font-family: var(--font-mono);
-  color: var(--text-2);
-  background: var(--bg-inset);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 4px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.row-desc {
-  margin-top: 3px;
-  font-size: 11.5px;
-  color: var(--text-2);
-  line-height: 1.6;
-}
-.message {
-  font-size: 12px;
-  color: var(--green);
-  padding: 0 0 10px;
-}
-.log-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 0 6px;
-}
-.log-actions {
-  display: flex;
-  gap: 6px;
-}
-.alert-list {
-  max-height: 300px;
-  overflow-y: auto;
-}
-.alert-item {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  padding: 5px 0;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-}
-.alert-item:last-child {
-  border-bottom: none;
-}
-.a-time {
-  flex: 0 0 auto;
-  color: var(--text-3);
-}
-.a-msg {
-  color: var(--text-1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.log-none {
-  color: var(--text-3);
-  font-size: 12px;
-  text-align: center;
-  padding: 18px 0;
-}
-.update-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-.update-row input {
-  flex: 1;
-  min-width: 0;
-  background: var(--bg-inset);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--text-1);
-  font-size: 11px;
-  font-family: var(--font-mono);
-  padding: 4px 8px;
-  outline: none;
-}
-.update-row input:focus {
-  border-color: var(--accent);
-  background: var(--bg-panel);
-}
-.update-state {
-  margin-top: 8px;
-  font-size: 12px;
-}
-.update-state.ok {
-  color: var(--green);
-}
-.update-state.err {
-  color: var(--red);
-  overflow-wrap: anywhere;
-}
-.update-notes {
-  display: block;
-  margin: 4px 0;
-  color: var(--text-2);
-  font-size: 11.5px;
-}
-.update-state .btn {
-  margin-left: 8px;
-}
-.kv {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 8px 0;
-  font-size: 12px;
-  color: var(--text-2);
-  border-bottom: 1px solid var(--line);
-}
-.kv:last-child {
-  border-bottom: none;
-}
-.kv b {
-  color: var(--text-1);
-  font-weight: 500;
-  text-align: right;
-}
-.note {
-  margin: 8px 2px 0;
-  font-size: 11.5px;
-  color: var(--text-3);
-  line-height: 1.7;
+.rule, .update { background: var(--bg-inset); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
+.rule .row, .update .row { padding: 0 0 10px; }
+.thresholds, .thresholds label { display: flex; align-items: center; color: var(--text-2); gap: 7px; }
+.thresholds { gap: 18px; }
+.thresholds input { width: 84px; padding: 4px 5px; background: var(--bg-panel); }
+.path { overflow-wrap: anywhere; min-width: 0; }
+.kbd { font-size: 11.5px; padding: 3px 8px; color: var(--text-2); }
+#endpoint { min-width: 0; flex: 1; max-width: 500px; margin-left: auto; }
+.update p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bar-fill { background: var(--accent); }
+.unknown { animation: loading calc(var(--t-slow) * 3) var(--ease) infinite alternate; }
+@keyframes loading { to { transform: translateX(233%); } }
+@media (max-width: 1100px) {
+  .profile { padding: 10px; }
+  .split, .switches { gap: 14px; }
+  .row { gap: 8px; }
+  nav .btn { padding-inline: 4px; }
 }
 </style>

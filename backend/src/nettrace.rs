@@ -5,11 +5,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ferrisetw::parser::Parser;
-use ferrisetw::provider::Provider;
-use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::UserTrace;
+#[cfg(windows)]
 use ferrisetw::EventRecord;
+#[cfg(windows)]
+use ferrisetw::parser::Parser;
+#[cfg(windows)]
+use ferrisetw::provider::Provider;
+#[cfg(windows)]
+use ferrisetw::schema_locator::SchemaLocator;
+#[cfg(windows)]
+use ferrisetw::trace::{TraceTrait, UserTrace};
+#[cfg(windows)]
 use tauri::Manager;
 
 use crate::AppState;
@@ -33,18 +39,24 @@ pub fn active() -> bool {
 }
 
 /// 单条内核网络事件的解析与聚合
+#[cfg(windows)]
 fn handle_event(app: &tauri::AppHandle, record: &EventRecord, locator: &SchemaLocator) {
     let eid = record.event_id();
-    // 10 = 发送, 11 = 接收
-    if eid != 10 && eid != 11 {
-        return;
-    }
+    // TCP v4/v6 和 UDP v4/v6 的发送与接收事件。
+    let rx = match eid {
+        10 | 26 | 42 | 58 => false,
+        11 | 27 | 43 | 59 => true,
+        _ => return,
+    };
     let schema = match locator.event_schema(record) {
         Ok(s) => s,
         Err(_) => return,
     };
     let parser = Parser::create(record, &schema);
-    let pid: u32 = match parser.try_parse("ProcessId") {
+    let pid: u32 = match parser
+        .try_parse("PID")
+        .or_else(|_| parser.try_parse("ProcessId"))
+    {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -53,18 +65,21 @@ fn handle_event(app: &tauri::AppHandle, record: &EventRecord, locator: &SchemaLo
         Err(_) => return,
     };
     let state = app.state::<AppState>();
-    let mut totals = state
-        .net_totals
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let entry = totals.entry(pid).or_insert((0u64, 0u64));
-    if eid == 11 {
-        entry.0 = entry.0.saturating_add(size);
-    } else {
-        entry.1 = entry.1.saturating_add(size);
+    let totals = state.net_totals.read().unwrap_or_else(|p| p.into_inner());
+    if let Some((input, output)) = totals.get(&pid) {
+        (if rx { input } else { output }).fetch_add(size, Ordering::Relaxed);
+        return;
     }
+    drop(totals);
+    let mut totals = state.net_totals.write().unwrap_or_else(|p| p.into_inner());
+    let (input, output) = totals.entry(pid).or_default();
+    (if rx { input } else { output }).fetch_add(size, Ordering::Relaxed);
 }
 
+#[cfg(not(windows))]
+pub fn start(_: tauri::AppHandle) {}
+
+#[cfg(windows)]
 /// 管理员身份时启动常驻跟踪会话；事件量大,回调里只做最小聚合
 pub fn start(app: tauri::AppHandle) {
     if !is_admin() {
@@ -73,10 +88,9 @@ pub fn start(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
         let event_app = app.clone();
-        let callback =
-            move |record: &EventRecord, locator: &SchemaLocator| {
-                handle_event(&event_app, record, locator);
-            };
+        let callback = move |record: &EventRecord, locator: &SchemaLocator| {
+            handle_event(&event_app, record, locator);
+        };
 
         let provider = match Provider::by_name("Microsoft-Windows-Kernel-Network") {
             Ok(b) => b.add_callback(callback).build(),
@@ -96,10 +110,13 @@ pub fn start(app: tauri::AppHandle) {
             .enable(provider)
             .start()
         {
-            Ok((_trace, _handle)) => {
-                // 常驻:Trace 句柄不 drop(否则会话停止),由进程生命周期持有
-                std::mem::forget(_trace);
+            Ok((mut trace, _handle)) => {
                 TRACE_ACTIVE.store(true, Ordering::Relaxed);
+                let result = trace.process();
+                TRACE_ACTIVE.store(false, Ordering::Relaxed);
+                if let Err(e) = result {
+                    eprintln!("ETW 会话中断：{e:?}");
+                }
             }
             Err(e) => {
                 eprintln!("[pulse] ETW 网络跟踪启动失败:{e:?}");
@@ -109,25 +126,48 @@ pub fn start(app: tauri::AppHandle) {
 }
 
 /// 采样线程每 tick 调用:由累计字节数差值计算本周期速率(B/s)
-pub fn tick(app: &tauri::AppHandle, interval_ms: u32) {
-    if !active() {
-        return;
-    }
-    let secs = (interval_ms as f64 / 1000.0).max(0.001);
-    let state = app.state::<AppState>();
-    let totals = state
-        .net_totals
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
+pub fn tick(state: &AppState, dt_secs: f64) {
+    let now = std::time::Instant::now();
+    let mut stale = Vec::new();
     let mut prev = state.net_prev.lock().unwrap_or_else(|p| p.into_inner());
-    let mut bps = state.net_bps.lock().unwrap_or_else(|p| p.into_inner());
-    bps.clear();
-    for (pid, (rx, tx)) in &totals {
-        let (prx, ptx) = prev.get(pid).copied().unwrap_or((*rx, *tx));
-        let drx = rx.saturating_sub(prx);
-        let dtx = tx.saturating_sub(ptx);
-        bps.insert(*pid, ((drx as f64 / secs) as u64, (dtx as f64 / secs) as u64));
+    let mut rates = std::collections::HashMap::new();
+    {
+        let totals = state.net_totals.read().unwrap_or_else(|p| p.into_inner());
+        for (&pid, (rx, tx)) in totals.iter() {
+            let (a, b) = (rx.load(Ordering::Relaxed), tx.load(Ordering::Relaxed));
+            let last = prev.entry(pid).or_insert((0, 0, now));
+            if (a, b) != (last.0, last.1) {
+                rates.insert(
+                    pid,
+                    (
+                        crate::sampler::rate(a.saturating_sub(last.0), dt_secs),
+                        crate::sampler::rate(b.saturating_sub(last.1), dt_secs),
+                    ),
+                );
+                *last = (a, b, now);
+            } else if now.duration_since(last.2).as_secs() >= 60 {
+                stale.push(pid);
+                last.2 = now;
+            }
+        }
     }
-    *prev = totals;
+    *state.net_bps.lock().unwrap_or_else(|p| p.into_inner()) = rates;
+    if !stale.is_empty() {
+        let sys = state.sys.lock().unwrap_or_else(|p| p.into_inner());
+        stale.retain(|pid| sys.process(sysinfo::Pid::from_u32(*pid)).is_none());
+        drop(sys);
+        if stale.is_empty() {
+            return;
+        }
+        let mut totals = state.net_totals.write().unwrap_or_else(|p| p.into_inner());
+        for pid in stale {
+            if let (Some((a, b, _)), Some((rx, tx))) = (prev.get(&pid), totals.get(&pid)) {
+                // 只删除读锁释放以来仍无增量的 PID。
+                if (*a, *b) == (rx.load(Ordering::Relaxed), tx.load(Ordering::Relaxed)) {
+                    totals.remove(&pid);
+                    prev.remove(&pid);
+                }
+            }
+        }
+    }
 }

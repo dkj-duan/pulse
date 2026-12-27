@@ -1,768 +1,674 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
-import { currentMonitor, cursorPosition } from "@tauri-apps/api/window";
-import { WebviewWindow, getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { initStore, loadWidgetCfg, store, type WidgetCfg } from "../store";
-import type { Sample } from "../types";
-import { isDark } from "../theme";
-import { fmtBytes, fmtSpeed, fmtUptime, pctColor } from "../utils";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { Menu } from "@tauri-apps/api/menu";
+import {
+  applyProfile, BAR_ITEM_CANDIDATES, DEFAULT_WIDGET_CONFIG, disposeSettings, initSettings,
+  PROFILES, settingsState, updateSettings, WIDGET_ITEMS,
+} from "../store/settings";
+import type { Sample, WidgetMode, WidgetTick } from "../types";
+import { palette } from "../theme";
 import { t } from "../i18n";
+import { fmtBytes, fmtDurationShort, fmtSpeedCompact, pctColor } from "../utils";
+import Sparkline from "./common/Sparkline.vue";
+import WidgetFrame from "./widget/WidgetFrame.vue";
 
-const win = getCurrentWebviewWindow();
-let moveTimer: number | undefined;
-let unlistenMoved: (() => void) | null = null;
-let unlistenCfg: (() => void) | null = null;
-let pingTimer: number | undefined;
-let hzTimer: number | undefined;
-
-const cfg = ref<WidgetCfg>(loadWidgetCfg());
-const pingMs = ref<number | null>(null);
+const cfg = computed(() => settingsState.data.widget);
+const activeProfile = computed(() => settingsState.data.activeProfile);
+const tick = shallowRef<WidgetTick | null>(null);
+const ping = ref<number | null>(null);
 const hz = ref<number | null>(null);
+let unlisten: UnlistenFn | undefined;
+let disposed = false;
 
-/* 底色透明度(深浅两套基色)+ 整体字号缩放 */
-const widgetBg = computed(() => {
-  const o = Math.min(1, Math.max(0.3, cfg.value.opacity ?? 0.82));
-  return isDark.value
-    ? `rgba(21, 24, 29, ${o.toFixed(2)})`
-    : `rgba(255, 255, 255, ${Math.min(1, o + 0.08).toFixed(2)})`;
-});
-const widgetZoom = computed(() => Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1)));
-
-/* 迷你趋势线:最近 60 个采样点(CPU 蓝 / GPU 绿) */
-function sparkLine(sel: (s: Sample) => number): string {
-  const pts = store.history.slice(-60);
-  if (pts.length < 2) return "";
-  const stepX = 120 / (pts.length - 1);
-  return pts
-    .map((s, i) => `${(i * stepX).toFixed(1)},${(22 - (sel(s) / 100) * 20 - 1).toFixed(1)}`)
-    .join(" ");
-}
-
-const sparkPoints = computed(() => sparkLine((s) => s.cpuTotal));
-const gpuSparkPoints = computed(() => sparkLine((s) => s.gpu?.util ?? 0));
-
-/* ══ 一键收起：胶囊模式 ══ */
-const collapsed = ref(localStorage.getItem("pulse-widget-collapsed") === "1");
-/* 胶囊双通道:CPU / GPU 各占一格,曲线 + 当前值 */
-function capLine(sel: (s: Sample) => number): string {
-  const pts = store.history.slice(-40);
-  if (pts.length < 2) return "";
-  const stepX = 100 / (pts.length - 1);
-  return pts
-    .map((s, i) => `${(i * stepX).toFixed(1)},${(16 - (sel(s) / 100) * 14 - 1).toFixed(1)}`)
-    .join(" ");
-}
-const capCpuPoints = computed(() => capLine((s) => s.cpuTotal));
-const capGpuPoints = computed(() => capLine((s) => s.gpu?.util ?? 0));
-const capCpuVal = computed(() => `${(store.latest?.cpuTotal ?? 0).toFixed(0)}%`);
-const capGpuVal = computed(() => {
-  const u = store.latest?.gpu?.util;
-  return u != null ? `${u}%` : "—";
-});
-const hasGpu = computed(() => !!store.latest?.gpu);
-
-function toggleCollapse(): void {
-  collapsed.value = !collapsed.value;
-  localStorage.setItem("pulse-widget-collapsed", collapsed.value ? "1" : "0");
-  applySize();
-  if (dock.value !== "none") {
-    docked.value = true;
-    void (async () => {
-      const x = await edgeX(dock.value, true);
-      if (x != null) await slideTo(x, pos.y, 160);
-      savePos();
-    })();
-  }
-}
-
-async function pingOnce(): Promise<void> {
-  if (!cfg.value.items.includes("ping")) return;
-  try {
-    const ms = await invoke<number | null>("ping_latency", {
-      host: cfg.value.pingHost || "223.5.5.5",
-    });
-    pingMs.value = ms;
-  } catch {
-    pingMs.value = null;
-  }
-}
-
-async function loadHz(): Promise<void> {
-  if (!cfg.value.items.includes("hz")) return;
-  try {
-    hz.value = await invoke<number | null>("get_refresh_rate");
-  } catch {
-    hz.value = null;
-  }
-}
-
-function applySize(): void {
-  // 字号缩放下内容按 zoom 放大,窗口要同步放大,否则右侧被裁
-  const f = Math.min(1.2, Math.max(0.8, cfg.value.fontScale ?? 1));
-  if (collapsed.value) {
-    win.setSize(new LogicalSize(Math.round(208 * f), Math.round(84 * f))).catch(() => {});
-    return;
-  }
-  const h = Math.round(Math.max(64, 42 + cfg.value.items.length * 22) * f);
-  win.setSize(new LogicalSize(Math.round(252 * f), h)).catch(() => {});
-}
-
-function loadCfgAndRestore(): void {
-  cfg.value = loadWidgetCfg();
-  applySize();
-  void pingOnce();
-  void loadHz();
-}
-
-/* ══ 贴边吸附自动隐藏 ════════════════════════════════════
-   触发条件是「深推」：把悬浮窗推进屏幕外 ≥40% 宽度——
-   路过边缘、贴边停顿都不会误触。吸附后只留 10px 把手，
-   悬停滑出；光标离开 900ms 后才藏回，操作途中不打扰。 */
-type DockSide = "none" | "left" | "right";
-const dock = ref<DockSide>("none");
-const docked = ref(false);
-const TAB = 10; // 吸附隐藏后留在屏内的把手宽度
-const OVERLAP_RATIO = 0.4; // 深推判定：出屏部分占窗宽的比例
-const LEAVE_DELAY = 900; // 光标离开后多久藏回
-let pos = { x: 0, y: 0 };
-let animSeq = 0;
-let animating = false;
-let settleTimer: number | undefined;
-let leaveTimer: number | undefined;
-
-function savePos(): void {
-  localStorage.setItem(
-    "pulse-widget-pos",
-    JSON.stringify({ x: pos.x, y: pos.y, dock: dock.value })
-  );
-}
-
-/** 窗口滑动动画：rAF 三次缓出，逐帧 setPosition */
-function slideTo(tx: number, ty: number, ms: number): Promise<void> {
-  const seq = ++animSeq;
-  const fx = pos.x;
-  const fy = pos.y;
-  const t0 = performance.now();
-  animating = true;
-  return new Promise((resolve) => {
-    const step = (t: number): void => {
-      if (seq !== animSeq) {
-        animating = false;
-        return resolve();
-      }
-      const k = Math.min(1, (t - t0) / ms);
-      const e = 1 - Math.pow(1 - k, 3);
-      pos = { x: Math.round(fx + (tx - fx) * e), y: Math.round(fy + (ty - fy) * e) };
-      void win.setPosition(new PhysicalPosition(pos.x, pos.y)).catch(() => {});
-      if (k < 1) requestAnimationFrame(step);
-      else {
-        animating = false;
-        resolve();
-      }
-    };
-    requestAnimationFrame(step);
-  });
-}
-
-async function screenBounds(): Promise<{
-  sx: number; sy: number; sw: number; sh: number; w: number; h: number;
-} | null> {
-  const mon = await currentMonitor();
-  if (!mon) return null;
-  const size = await win.innerSize();
+// 除首帧外只接收 WidgetTick，不持有 Sample 或主窗口的历史队列。
+function firstTick(s: Sample): WidgetTick {
   return {
-    sx: mon.position.x,
-    sy: mon.position.y,
-    sw: mon.size.width,
-    sh: mon.size.height,
-    w: size.width,
-    h: size.height,
+    ts: s.ts, cpuTotal: s.cpuTotal, memUsed: s.memUsed, memTotal: s.memTotal,
+    memPct: s.memTotal ? s.memUsed / s.memTotal * 100 : 0,
+    gpuUtil: s.gpu?.util ?? null, gpuTemp: s.gpu?.temp || null,
+    gpuName: s.gpu?.name ?? null, gpuCount: s.gpus?.length ?? (s.gpu ? 1 : 0),
+    gpuMemPct: s.gpu?.memTotal ? s.gpu.memUsed / s.gpu.memTotal * 100 : null,
+    netRxBps: s.nets.reduce((sum, n) => sum + n.rxBps, 0),
+    netTxBps: s.nets.reduce((sum, n) => sum + n.txBps, 0),
+    diskReadBps: s.diskReadBps, diskWriteBps: s.diskWriteBps, diskActivePct: s.diskActivePct,
+    uptimeSecs: s.uptimeSecs, procCount: s.procCount, battery: s.battery, profile: s.profile,
   };
 }
 
-/** side 侧「贴齐位 / 藏起位」的窗口 x（物理像素） */
-async function edgeX(side: DockSide, hidden: boolean): Promise<number | null> {
-  const b = await screenBounds();
-  if (!b || side === "none") return null;
-  if (side === "right") return hidden ? b.sx + b.sw - TAB : b.sx + b.sw - b.w;
-  return hidden ? b.sx - b.w + TAB : b.sx;
+const CAPACITY = 48;
+const cpuHist: number[] = [];
+const gpuHist: number[] = [];
+const netHist: number[] = [];
+let cursor = 0;
+let gpuPoints = 0;
+const gpuCount = computed(() => tick.value?.gpuCount ?? 0);
+const gpuIndex = computed(() => {
+  const index = settingsState.data.selectedGpuIndex;
+  return index >= 0 && index < gpuCount.value ? index : 0;
+});
+const gpuTitle = computed(() => {
+  const name = tick.value?.gpuName;
+  if (gpuCount.value < 2) return name ?? undefined;
+  return [name, `GPU #${gpuIndex.value + 1}`, t("ov.gpuSwitch")].filter(Boolean).join(" · ");
+});
+function selectGpu(index: number) {
+  if (index === gpuIndex.value || index >= gpuCount.value) return;
+  void updateSettings({ selectedGpuIndex: index }).catch(console.warn);
+}
+function cycleGpu() {
+  if (gpuCount.value > 1) selectGpu((gpuIndex.value + 1) % gpuCount.value);
+}
+// 同型号显卡也要分开记录。
+watch(gpuIndex, () => { gpuPoints = 0; });
+
+function receive(next: WidgetTick) {
+  if (disposed || tick.value?.ts === next.ts) return;
+  // 无独显数据时，第二条百分比曲线复用为内存。切换来源时不拼接两种读数。
+  if (tick.value?.gpuName !== next.gpuName ||
+      (tick.value?.gpuUtil == null) !== (next.gpuUtil == null)) gpuPoints = 0;
+  gpuPoints = Math.min(CAPACITY, gpuPoints + 1);
+  cpuHist[cursor] = next.cpuTotal;
+  gpuHist[cursor] = next.gpuUtil ?? next.memPct;
+  netHist[cursor] = next.netRxBps + next.netTxBps;
+  cursor = (cursor + 1) % CAPACITY;
+  tick.value = next;
 }
 
-/** 拖动停稳后判定：只有深推出屏才吸附藏起，否则留在原地不动 */
-async function evaluateDock(): Promise<void> {
-  const b = await screenBounds();
-  if (!b) return;
-  let side: DockSide = "none";
-  if (pos.x + b.w - (b.sx + b.sw) >= b.w * OVERLAP_RATIO) side = "right";
-  else if (b.sx - pos.x >= b.w * OVERLAP_RATIO) side = "left";
-  dock.value = side;
-  if (side !== "none") {
-    pos = { ...pos, y: Math.max(b.sy + 8, Math.min(pos.y, b.sy + b.sh - b.h - 8)) };
-    docked.value = true;
-    const x = await edgeX(side, true);
-    if (x != null) await slideTo(x, pos.y, 180);
-  }
-  savePos();
-}
-
-function onEnter(): void {
-  window.clearTimeout(leaveTimer);
-  if (dock.value === "none" || !docked.value) return;
-  docked.value = false;
-  void (async () => {
-    const x = await edgeX(dock.value, false);
-    if (x == null) return;
-    await slideTo(x, pos.y, 200);
-    savePos();
-    // 滑出后光标若已被甩在窗外，按离开处理；否则保持展开任由操作
-    const cur = await cursorPosition().catch(() => null);
-    const b = await screenBounds();
-    if (cur && b && (cur.x < pos.x || cur.x > pos.x + b.w || cur.y < pos.y || cur.y > pos.y + b.h)) {
-      onLeave();
-    }
-  })();
-}
-
-function onLeave(): void {
-  if (dock.value === "none" || docked.value) return;
-  window.clearTimeout(leaveTimer);
-  leaveTimer = window.setTimeout(() => {
-    docked.value = true;
-    void (async () => {
-      const x = await edgeX(dock.value, true);
-      if (x != null) await slideTo(x, pos.y, 180);
-      savePos();
-    })();
-  }, LEAVE_DELAY);
+function ordered(series: number[], count = series.length) {
+  if (!cfg.value.showSpark || !count) return [];
+  const start = (cursor - count + CAPACITY) % CAPACITY;
+  return start < cursor ? series.slice(start, cursor) : series.slice(start).concat(series.slice(0, cursor));
 }
 
 onMounted(async () => {
-  await initStore();
-  loadCfgAndRestore();
-  unlistenCfg = await listen<WidgetCfg>("widget-cfg", (e) => {
-    if (e.payload?.items?.length) {
-      cfg.value = e.payload;
-      applySize();
-      void pingOnce();
-      void loadHz();
-    }
-  });
-
-  // 恢复上次位置（含吸附侧：吸附则直接以藏起状态出现）
-  const saved = localStorage.getItem("pulse-widget-pos");
-  if (saved) {
-    try {
-      const p = JSON.parse(saved) as { x: number; y: number; dock?: DockSide };
-      pos = { x: p.x, y: p.y };
-      dock.value = p.dock ?? "none";
-      const b = await screenBounds();
-      if (dock.value !== "none") {
-        docked.value = true;
-        const x = await edgeX(dock.value, true);
-        const y = b ? Math.max(b.sy + 8, Math.min(p.y, b.sy + b.sh - b.h - 8)) : p.y;
-        pos = { x: x ?? p.x, y };
-      }
-      await win.setPosition(new PhysicalPosition(pos.x, pos.y));
-    } catch {
-      // 位置无效则用默认
-    }
+  // 采样器使用 emit_to("widget", …)，监听目标必须包含窗口标签。
+  const [, stop] = await Promise.all([
+    initSettings(),
+    listen<WidgetTick>("widget-tick", ({ payload }) => receive(payload), { target: "widget" }),
+  ]);
+  unlisten = stop;
+  if (disposed) {
+    unlisten();
+    disposeSettings();
+    return;
   }
-  unlistenMoved = await win.onMoved(({ payload }) => {
-    pos = { x: payload.x, y: payload.y };
-    if (animating) return; // 动画中的程序性移动不参与吸附判定
-    window.clearTimeout(settleTimer);
-    settleTimer = window.setTimeout(() => {
-      void evaluateDock();
-    }, 240);
-    window.clearTimeout(moveTimer);
-    moveTimer = window.setTimeout(() => {
-      savePos();
-    }, 300);
-  });
-
-  pingTimer = window.setInterval(pingOnce, 2000);
-  hzTimer = window.setInterval(loadHz, 30_000);
-});
-onBeforeUnmount(() => {
-  unlistenMoved?.();
-  unlistenCfg?.();
-  if (pingTimer) window.clearInterval(pingTimer);
-  if (hzTimer) window.clearInterval(hzTimer);
+  const s = await invoke<Sample | null>("get_latest").catch(() => null);
+  if (s && !tick.value) receive(firstTick(s));
 });
 
-async function openMain(): Promise<void> {
-  try {
-    const main = await WebviewWindow.getByLabel("main");
-    if (!main) return;
-    await main.show();
-    await main.setFocus();
-  } catch {
-    // 主窗口未就绪时忽略
-  }
-}
+const barKeys = new Set(BAR_ITEM_CANDIDATES.map(({ key }) => key));
+const barItems = computed(() => {
+  const keys = [...new Set(cfg.value.barItems)].filter((key) => barKeys.has(key));
+  return keys.length ? keys.slice(0, 5) : DEFAULT_WIDGET_CONFIG.barItems;
+});
 
-async function hide(): Promise<void> {
-  await invoke("set_widget_visible", { visible: false }).catch(() => {});
-}
+// 两处共用一个探测任务，配置广播不重启未变化的计时器。
+watch(() => cfg.value.items.includes("ping") || barItems.value.includes("ping")
+  ? cfg.value.pingHost || DEFAULT_WIDGET_CONFIG.pingHost : null,
+  (host, _, cleanup) => {
+    ping.value = null;
+    if (!host) return;
+    let expired = false;
+    let pending = false;
+    async function probe() {
+      if (pending) return;
+      pending = true;
+      const ms = await invoke<number | null>("ping_latency", { host }).catch(() => null);
+      if (!expired) ping.value = ms;
+      pending = false;
+    }
+    void probe();
+    const timer = window.setInterval(probe, 4000);
+    cleanup(() => {
+      expired = true;
+      window.clearInterval(timer);
+    });
+  }, { immediate: true });
 
-interface Row {
-  key: string;
-  label: string;
+watch(() => cfg.value.items.includes("hz"), (enabled, _, cleanup) => {
+  hz.value = null;
+  if (!enabled) return;
+  let expired = false;
+  cleanup(() => { expired = true; });
+  void invoke<number | null>("get_refresh_rate").then((rate) => {
+    if (!expired) hz.value = rate;
+  }).catch(console.warn);
+}, { immediate: true });
+
+const missing = "—";
+const percent = (v?: number | null) => v == null ? missing : `${Math.round(v)}%`;
+const speed = (v?: number) => v == null ? missing : fmtSpeedCompact(v);
+const rates = computed(() => [speed(tick.value?.netRxBps), speed(tick.value?.netTxBps)]);
+// 每个方向最多五个等宽字符，避免 99.99K/s 舍入为 100.0K 时挤占相邻读数。
+const compact = computed(() => rates.value.map((v) => {
+  const rate = v.replace(/(?:\.0)?([BKMG])\/s$/, "$1");
+  return rate.length > 5 ? ">999G" : rate;
+}));
+const status = computed(() => {
+  if (!tick.value) return "";
+  if ((tick.value.gpuTemp ?? 0) >= 85) return "hot";
+  return tick.value.cpuTotal >= 85 ? "busy" : "live";
+});
+
+const channels = computed(() => {
+  const s = tick.value;
+  const network = cfg.value.mode === "card" && s?.gpuUtil == null;
+  return [
+    { label: "CPU", value: percent(s?.cpuTotal), color: "var(--accent)", values: ordered(cpuHist), max: 100 },
+    network
+      ? { label: "NET", value: s ? speed(s.netRxBps + s.netTxBps) : missing,
+          color: "var(--green)", values: ordered(netHist), max: null }
+      : { label: s?.gpuUtil == null ? "MEM" : "GPU", value: percent(s?.gpuUtil ?? s?.memPct),
+          color: "var(--teal)", values: ordered(gpuHist, gpuPoints), max: 100 },
+  ];
+});
+
+interface Metric {
   value: string;
-  color?: string;
-  bar?: number;
+  bar?: number | null;
+  title?: string;
 }
+const meter = (v?: number | null): Metric => ({ value: percent(v), bar: v });
+const labels = new Map(WIDGET_ITEMS.map((item) => [item.key, item.labelKey]));
+const items = computed(() => cfg.value.items.filter((key) => labels.has(key)));
 
-const memPct = computed(() => {
-  const s = store.latest;
-  if (!s || s.memTotal === 0) return 0;
-  return (s.memUsed / s.memTotal) * 100;
+const cells = computed<Record<string, Metric>>(() => {
+  const s = tick.value;
+  return {
+    cpu: meter(s?.cpuTotal),
+    mem: { ...meter(s?.memPct), title: s ? `${fmtBytes(s.memUsed)} / ${fmtBytes(s.memTotal)}` : undefined },
+    gpu: { ...meter(s?.gpuUtil), title: gpuTitle.value },
+    net: { value: `↓${rates.value[0]}  ↑${rates.value[1]}` },
+    temp: { value: s?.gpuTemp ? `${Math.round(s.gpuTemp)} °C` : missing, title: s?.gpuName ?? undefined },
+    disk: { ...meter(s?.diskActivePct), title: s ?
+      `${t("ov.diskRead")} ${speed(s.diskReadBps)} · ${t("ov.diskWrite")} ${speed(s.diskWriteBps)}` : undefined },
+    ping: { value: ping.value == null ? missing : `${Math.round(ping.value)} ms`, title: cfg.value.pingHost },
+    hz: { value: hz.value == null ? missing : `${Math.round(hz.value)} Hz` },
+    uptime: { value: s ? fmtDurationShort(s.uptimeSecs) : missing },
+    procs: { value: s ? String(s.procCount) : missing },
+    battery: { ...meter(s?.battery?.percent), title: s?.battery ?
+      t(s.battery.acOnline ? "ov.ac" : "ov.onBattery") : undefined },
+  };
 });
+const rows = computed(() => items.value.map((key) => ({
+  key, label: t(labels.get(key)!), ...cells.value[key],
+})));
 
-const nets = computed(() => store.latest?.nets ?? []);
-const mainNet = computed(() => {
-  const list = nets.value.filter((n) => n.totalRx + n.totalTx > 0);
-  if (list.length === 0) return nets.value[0] ?? null;
-  return list.reduce((a, b) => (a.rxBps + a.txBps >= b.rxBps + b.txBps ? a : b));
+// 固定每类读数的最大字宽，避免采样时窗口跟着数值跳动。网速保留两组方向和单位。
+const barSlots: Record<string, [string, number]> = {
+  cpu: ["CPU", 54], mem: ["MEM", 54], gpu: ["GPU", 54], battery: ["BAT", 54],
+  temp: ["TEMP", 68], disk: ["DISK", 60], ping: ["PING", 76], net: ["NET", 94],
+};
+const barGap = 14;
+const barWidth = computed(() => 2 * 9 + 20 + barItems.value.reduce(
+  (sum, key) => sum + barGap + barSlots[key][1], 0,
+));
+const barMetrics = computed(() => barItems.value.map((key) => {
+  const [label, width] = barSlots[key];
+  const { value, bar, title } = cells.value[key];
+  return {
+    key, label, width, title: title ?? t(labels.get(key)!),
+    value: value.replace(" ", ""),
+    color: bar != null && (key === "cpu" || key === "mem") ? pctColor(bar) : undefined,
+  };
+}));
+
+const scale = computed(() => Math.max(0.85, Math.min(1.2, cfg.value.fontScale)));
+const size = computed(() => {
+  const { mode, showSpark } = cfg.value;
+  // 卡片上下内距 8+10，顶栏 22，波形含间隔 54，指标行高 23。
+  const [w, h] = mode === "card" ? [252, 40 + (showSpark ? 54 : 0) + items.value.length * 23]
+    : mode === "pill" ? [212, showSpark ? 80 : 56] : [barWidth.value, 34];
+  return { width: Math.ceil(w * scale.value), height: Math.ceil(h * scale.value) };
 });
-
-function latencyColor(ms: number): string {
-  if (ms < 60) return "#42c878";
-  if (ms < 120) return "#e0a23c";
-  return "#e5544b";
-}
-
-const rows = computed<Row[]>(() => {
-  const s = store.latest;
-  const out: Row[] = [];
-  for (const key of cfg.value.items) {
-    switch (key) {
-      case "cpu": {
-        const v = s?.cpuTotal ?? 0;
-        out.push({ key, label: t("w.item.cpu"), value: `${v.toFixed(0)}%`, color: pctColor(v), bar: v });
-        break;
-      }
-      case "mem":
-        out.push({
-          key,
-          label: t("w.item.mem"),
-          value: `${memPct.value.toFixed(0)}%`,
-          color: pctColor(memPct.value),
-          bar: memPct.value,
-        });
-        break;
-      case "gpu":
-        if (s?.gpu) {
-          out.push({
-            key,
-            label: t("w.item.gpu"),
-            value: `${s.gpu.util}%`,
-            color: pctColor(s.gpu.util),
-            bar: s.gpu.util,
-          });
-        } else {
-          out.push({ key, label: t("w.item.gpu"), value: "—" });
-        }
-        break;
-      case "net":
-        out.push({
-          key,
-          label: t("w.item.net"),
-          value: `${fmtSpeed(mainNet.value?.rxBps ?? 0)} / ${fmtSpeed(mainNet.value?.txBps ?? 0)}`,
-        });
-        break;
-      case "temp":
-        if (s?.gpu && s.gpu.temp > 0) {
-          out.push({ key, label: t("w.item.temp"), value: `${s.gpu.temp}°C`, color: pctColor(s.gpu.temp) });
-        } else {
-          out.push({ key, label: t("w.item.temp"), value: "—" });
-        }
-        break;
-      case "disk":
-        out.push({
-          key,
-          label: t("w.item.disk"),
-          value: `${fmtSpeed(s?.diskReadBps ?? 0)} / ${fmtSpeed(s?.diskWriteBps ?? 0)}`,
-        });
-        break;
-      case "ping":
-        out.push({
-          key,
-          label: t("w.item.ping"),
-          value: pingMs.value != null ? `${pingMs.value.toFixed(0)} ms` : t("w.timeout"),
-          color: pingMs.value != null ? latencyColor(pingMs.value) : "#e5544b",
-        });
-        break;
-      case "hz":
-        out.push({
-          key,
-          label: t("w.item.hz"),
-          value: hz.value != null ? `${hz.value.toFixed(0)} Hz` : "—",
-        });
-        break;
-      case "uptime":
-        out.push({ key, label: t("w.item.uptime"), value: fmtUptime(s?.uptimeSecs ?? 0) });
-        break;
-      case "procs":
-        out.push({ key, label: t("w.item.procs"), value: String(s?.procCount ?? 0) });
-        break;
-      case "battery": {
-        const bat = s?.battery;
-        if (bat) {
-          out.push({
-            key,
-            label: t("w.item.battery"),
-            value: `${bat.percent}% · ${bat.acOnline ? t("w.charging") : t("w.onBattery")}`,
-            color: bat.acOnline ? undefined : pctColor(bat.percent),
-          });
-        } else {
-          out.push({ key, label: t("w.item.battery"), value: "—" });
-        }
-        break;
-      }
+const preview = ref<number | null>(null);
+const opacity = computed(() => preview.value ?? Math.max(0.35, Math.min(1, cfg.value.opacity)));
+const showHud = ref(false);
+let hudTimer: number | undefined;
+let saveTimer: number | undefined;
+let revision = 0;
+function adjustOpacity(e: WheelEvent) {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  if (!e.deltaY) return;
+  const value = Math.max(35, Math.min(100, Math.round(opacity.value * 100) - Math.sign(e.deltaY) * 5)) / 100;
+  preview.value = value;
+  showHud.value = true;
+  window.clearTimeout(hudTimer);
+  hudTimer = window.setTimeout(() => { showHud.value = false; }, 1100);
+  window.clearTimeout(saveTimer);
+  const id = ++revision;
+  saveTimer = window.setTimeout(async () => {
+    saveTimer = undefined;
+    try {
+      await updateSettings({ widget: { opacity: value } });
+    } catch (error) {
+      console.warn(error);
+    } finally {
+      // 新一轮滚动已开始时，旧的 IPC 回执不能清掉本地预览。
+      if (revision === id) preview.value = null;
     }
-  }
-  return out;
+  }, 260);
+}
+const tokens = computed(() => {
+  const p = palette.value;
+  return {
+    "--panel": p.bg, "--text-1": p.tooltipText, "--text-2": p.text, "--text-3": p.textFaint,
+    "--accent": p.accent, "--green": p.green, "--teal": p.teal, "--orange": p.orange, "--red": p.red,
+    "--opacity": `${Math.round(opacity.value * 100)}%`,
+    "--bar-gap": `${barGap}px`,
+  };
 });
 
-const memText = computed(() => {
-  const s = store.latest;
-  if (!s) return "";
-  return `内存 ${fmtBytes(s.memUsed)} / ${fmtBytes(s.memTotal)}`;
+const modes: WidgetMode[] = ["card", "pill", "bar"];
+const nextMode = computed(() => modes[(modes.indexOf(cfg.value.mode) + 1) % modes.length]);
+const setMode = (mode: WidgetMode) => void updateSettings({ widget: { mode } }).catch(console.warn);
+const openMain = () => void invoke("show_main_window").catch(console.warn);
+const hide = () => void invoke("set_widget_visible", { visible: false }).catch(console.warn);
+
+// Windows 原生拖拽可能接管 mouseup。第二次按下时先于拖拽指令处理，
+// 浏览器正常派发 dblclick 时也只打开一次。
+let handledAt = -Infinity;
+function openOnDoubleClick(e: MouseEvent) {
+  if (e.button !== 0 || (e.target as Element).closest("button")) return;
+  if (e.type === "mousedown") {
+    if (e.detail !== 2) return;
+    e.stopPropagation();
+    handledAt = e.timeStamp;
+  } else if (e.timeStamp - handledAt < 500) return;
+  openMain();
+}
+
+let menu: Menu | undefined;
+async function contextMenu() {
+  // popup 返回时菜单可能仍在等待选择，保留回调直至下次打开或卸载。
+  await menu?.close();
+  menu = await Menu.new({
+    items: [
+      { text: t("w.openMain"), action: openMain },
+      { item: "Separator" },
+      ...modes.map((mode) => ({
+        text: t(`set.widgetMode.${mode}`), checked: cfg.value.mode === mode, action: () => setMode(mode),
+      })),
+      ...(gpuCount.value > 1 ? [{
+        text: t("ov.gpuSwitch"),
+        items: Array.from({ length: gpuCount.value }, (_, index) => ({
+          text: `GPU #${index + 1}`, checked: gpuIndex.value === index, action: () => selectGpu(index),
+        })),
+      }] : []),
+      {
+        text: t("profile.title"),
+        items: PROFILES.map(({ id, labelKey }) => ({
+          text: t(labelKey), checked: activeProfile.value === id,
+          action: () => void applyProfile(id).catch(console.warn),
+        })),
+      },
+      { item: "Separator" },
+      {
+        text: t("set.widgetLocked"), checked: cfg.value.locked,
+        action: () => void updateSettings({ widget: { locked: !cfg.value.locked } }).catch(console.warn),
+      },
+      { text: t("w.hide"), action: hide },
+    ],
+  });
+  if (disposed) return menu.close();
+  await menu.popup();
+}
+
+onBeforeUnmount(() => {
+  disposed = true;
+  window.clearTimeout(hudTimer);
+  window.clearTimeout(saveTimer);
+  if (saveTimer !== undefined) void updateSettings({ widget: { opacity: opacity.value } }).catch(console.warn);
+  unlisten?.();
+  disposeSettings();
+  void menu?.close().catch(console.warn);
 });
 </script>
 
 <template>
-  <div
+  <WidgetFrame
+    v-if="settingsState.loaded"
+    v-bind="size"
     class="widget"
-    :style="{ background: widgetBg, zoom: widgetZoom, '--wt-zoom': String(widgetZoom) }"
-    v-widget-drag
-    :data-dock="dock !== 'none' ? dock : undefined"
-    :data-hidden="docked || undefined"
-    :data-collapsed="collapsed || undefined"
-    @dblclick="openMain"
-    @mouseenter="onEnter"
-    @mouseleave="onLeave"
+    :class="cfg.mode"
+    :style="tokens"
+    @wheel="adjustOpacity"
+    @contextmenu.prevent="contextMenu().catch(console.warn)"
+    @mousedown.capture="openOnDoubleClick"
+    @dblclick="openOnDoubleClick"
   >
-    <div class="w-head">
-      <span class="w-brand" :title="memText">
-        <i class="w-dot"></i>PULSE
-      </span>
-      <span class="w-actions">
-        <button class="w-btn" :title="collapsed ? t('w.expand') : t('w.collapse')" @click.stop="toggleCollapse">
-          <svg viewBox="0 0 12 12" :class="{ flip: collapsed }">
-            <path d="M3 4.5 L6 7.5 L9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+    <div :key="cfg.mode" class="face"
+         :style="{ zoom: scale, width: size.width / scale + 'px', height: size.height / scale + 'px' }">
+      <template v-if="cfg.mode === 'bar'">
+        <button class="bar-mode" :title="t('set.widgetMode.card')" @dblclick.stop @click="setMode('card')">
+          <svg viewBox="0 0 20 20"><path d="M1 10h4l3-7 4 14 3-7h4" /></svg>
         </button>
-        <button class="w-btn" :title="t('w.hide')" @click.stop="hide">
-          <svg viewBox="0 0 12 12">
-            <path d="M2.5 2.5 L9.5 9.5 M9.5 2.5 L2.5 9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-          </svg>
-        </button>
-      </span>
-    </div>
+        <span v-for="metric in barMetrics" :key="metric.key"
+              :class="metric.key === 'net' ? 'transfer' : 'readout'"
+              :style="{ width: metric.width + 'px' }" :title="metric.title">
+          <template v-if="metric.key === 'net'">
+            <b><i>↓</i>{{ compact[0] }}</b>
+            <b><i>↑</i>{{ compact[1] }}</b>
+          </template>
+          <template v-else>
+            {{ metric.label }}<b :style="{ color: metric.color }">{{ metric.value }}</b>
+          </template>
+        </span>
+      </template>
 
-    <div v-if="collapsed" class="w-caps">
-      <div class="w-cap">
-        <span class="w-cap-head"><i>CPU</i><b>{{ capCpuVal }}</b></span>
-        <svg viewBox="0 0 100 18" preserveAspectRatio="none">
-          <polyline :points="capCpuPoints" fill="none" stroke="var(--wt-accent)" stroke-width="1.3" stroke-linejoin="round" />
-        </svg>
-      </div>
-      <div v-if="hasGpu" class="w-cap">
-        <span class="w-cap-head"><i>GPU</i><b>{{ capGpuVal }}</b></span>
-        <svg viewBox="0 0 100 18" preserveAspectRatio="none">
-          <polyline :points="capGpuPoints" fill="none" stroke="var(--wt-accent-2)" stroke-width="1.3" stroke-linejoin="round" />
-        </svg>
-      </div>
-    </div>
+      <template v-else>
+        <header v-if="cfg.mode === 'card'">
+          <svg class="pulse" viewBox="0 0 20 20"><path d="M1 10h4l3-7 4 14 3-7h4" /></svg>
+          <strong>Pulse</strong>
+          <i class="status" :class="status" :title="status === 'hot' ? 'GPU ' + cells.temp.value
+            : status === 'busy' ? 'CPU ' + cells.cpu.value : t(tick ? 'ov.live' : 'ov.connecting')" />
+          <span v-if="activeProfile !== 'default'" class="profile">{{ t(`profile.${activeProfile}`) }}</span>
+          <div class="actions" @dblclick.stop>
+            <button :title="t('w.cycleMode')" @click="setMode(nextMode)">
+              <svg viewBox="0 0 20 20"><rect x="2" y="5" width="16" height="10" rx="5"/><path d="M10 5v10"/></svg>
+            </button>
+            <button :title="t('w.openMain')" @click="openMain">
+              <svg viewBox="0 0 20 20"><path d="M8 4H4a1 1 0 0 0-1 1v11h12v-5M11 3h6v6m0-6-8 8"/></svg>
+            </button>
+            <button class="hide" :title="t('w.hide')" @click="hide">
+              <svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>
+            </button>
+          </div>
+        </header>
 
-    <div v-if="!collapsed" class="w-rows">
-      <div v-for="r in rows" :key="r.key" class="w-row" :title="`${r.label}: ${r.value}`">
-        <span class="w-label">{{ r.label }}</span>
-        <div v-if="r.key === 'cpu' && cfg.showSpark" class="w-spark">
-          <svg viewBox="0 0 120 24" preserveAspectRatio="none">
-            <polyline :points="sparkPoints" fill="none" stroke="var(--wt-accent)" stroke-width="1.4" stroke-linejoin="round" />
-          </svg>
+        <div v-if="cfg.showSpark || cfg.mode === 'pill'" class="channels">
+          <div v-for="c in channels" :key="c.label" class="channel" :style="{ '--ink': c.color }">
+            <button v-if="c.label === 'GPU' && gpuCount > 1" class="gpu-switch"
+                    :title="gpuTitle" @click="cycleGpu">
+              <span :key="gpuIndex">GPU {{ gpuIndex + 1 }}</span>
+            </button>
+            <span v-else :title="c.label === 'GPU' ? gpuTitle : undefined">{{ c.label }}</span>
+            <b>{{ c.value }}</b>
+            <Sparkline
+              v-if="cfg.showSpark" :values="c.values" :max="c.max" :width="104"
+              :height="22" color="var(--ink)"
+            />
+          </div>
         </div>
-        <div v-else-if="r.key === 'gpu' && cfg.showSpark && gpuSparkPoints" class="w-spark">
-          <svg viewBox="0 0 120 24" preserveAspectRatio="none">
-            <polyline :points="gpuSparkPoints" fill="none" stroke="var(--wt-accent-2)" stroke-width="1.4" stroke-linejoin="round" />
-          </svg>
+
+        <div v-if="cfg.mode === 'pill'" class="bottom">
+          <button :title="t('set.widgetMode.card')" @dblclick.stop @click="setMode('card')">
+            <svg viewBox="0 0 20 20"><path d="M3 9V4h5m9 7v5h-5M4 15 16 5"/></svg>
+          </button>
+          <span class="transfer">
+            <b><i>↓</i>{{ rates[0] }}</b>
+            <b><i>↑</i>{{ rates[1] }}</b>
+          </span>
+          <button :title="t('set.widgetMode.bar')" @dblclick.stop @click="setMode('bar')">
+            <svg viewBox="0 0 20 20"><rect x="2" y="7" width="16" height="6" rx="2"/></svg>
+          </button>
         </div>
-        <div v-else-if="r.bar != null" class="w-bar">
-          <i :style="{ width: `${Math.min(100, r.bar)}%`, background: r.color ?? 'var(--wt-accent)' }"></i>
-        </div>
-        <b class="w-val" :style="{ color: r.color }">{{ r.value }}</b>
-      </div>
+        <template v-else>
+          <div v-for="row in rows" :key="row.key" class="metric" :title="row.title">
+            <button v-if="row.key === 'gpu' && gpuCount > 1" class="gpu-switch"
+                    :title="gpuTitle" @click="cycleGpu">
+              <span :key="gpuIndex">GPU {{ gpuIndex + 1 }}</span>
+            </button>
+            <span v-else>{{ row.label }}</span>
+            <span v-if="row.bar != null" class="track">
+              <i :style="{ width: Math.min(100, Math.max(0, row.bar)) + '%', backgroundColor: pctColor(row.bar) }" />
+            </span>
+            <b>{{ row.value }}</b>
+          </div>
+        </template>
+      </template>
     </div>
-  </div>
+    <Transition name="hud">
+      <div v-if="showHud" class="opacity-hud" role="status">
+        {{ settingsState.data.locale === 'zh' ? '透明度' : 'Opacity' }} <b>{{ Math.round(opacity * 100) }}%</b>
+      </div>
+    </Transition>
+  </WidgetFrame>
 </template>
 
 <style scoped>
-/* 悬浮窗是独立 webview，不加载 App.vue 的令牌；
-   令牌自包含，深浅两套都走 :root[data-theme] */
+/* 独立 webview。深浅两套颜色随 theme.palette 更新，不依赖主窗口样式。 */
 .widget {
-  --wt-text-1: #e3e6ea;
-  --wt-text-2: #9aa3ad;
-  --wt-text-3: #626c76;
-  --wt-line: rgba(255, 255, 255, 0.1);
-  --wt-track: rgba(255, 255, 255, 0.09);
-  --wt-accent: #4da3ff;
-  --wt-accent-2: #3ecf8e;
-  /* zoom 会把整个盒子放大,根盒子反向除回去:窗口多大,盒子就恰好多大 */
-  width: calc(100vw / var(--wt-zoom, 1));
-  height: calc(100vh / var(--wt-zoom, 1));
-  box-sizing: border-box;
-  /* 覆盖在桌面上的小仪器：半透明玻璃底，压得住任何壁纸 */
-  background: rgba(21, 24, 29, 0.82);
-  -webkit-backdrop-filter: blur(22px) saturate(1.5);
-  backdrop-filter: blur(22px) saturate(1.5);
-  border: 1px solid var(--wt-line);
-  border-radius: 10px;
-  color: var(--wt-text-1);
-  padding: 7px 12px 9px;
-  user-select: none;
-  cursor: default;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 0.14s;
+  --t-med: 0.22s;
+  --t-slow: 0.45s;
+  --line: color-mix(in srgb, var(--text-1) 18%, transparent);
+  --hover: color-mix(in srgb, var(--accent) 12%, transparent);
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  position: fixed;
+  inset: 0;
   overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  font-size: 12px;
-  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.42);
-  position: relative;
-}
-:root[data-theme="light"] .widget {
-  --wt-text-1: #1b1e22;
-  --wt-text-2: #5b636c;
-  --wt-text-3: #9aa2aa;
-  --wt-line: rgba(0, 0, 0, 0.09);
-  --wt-track: rgba(0, 0, 0, 0.07);
-  --wt-accent: #1c6fd6;
-  --wt-accent-2: #0e9f6e;
-  background: rgba(255, 255, 255, 0.86);
-  box-shadow: 0 10px 32px rgba(30, 32, 36, 0.18);
-}
-.widget:hover {
-  border-color: var(--wt-text-3);
-}
-
-/* 吸附藏起后：屏内只留一条把手（左缘或右缘的竖向亮点） */
-.widget[data-dock="right"][data-hidden] {
-  border-top-left-radius: 10px;
-  border-bottom-left-radius: 10px;
-}
-.widget[data-dock="left"][data-hidden] {
-  border-top-right-radius: 10px;
-  border-bottom-right-radius: 10px;
-}
-.widget[data-hidden]::before {
-  content: "";
-  position: absolute;
-  top: 14px;
-  bottom: 14px;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--wt-accent);
-}
-.widget[data-dock="right"][data-hidden]::before {
-  left: 3px;
-}
-.widget[data-dock="left"][data-hidden]::before {
-  right: 3px;
-}
-.widget[data-hidden] .w-head,
-.widget[data-hidden] .w-rows,
-.widget[data-hidden] .w-caps {
-  opacity: 0;
-}
-
-/* 收起为胶囊:头部 + CPU/GPU 双通道迷你曲线 */
-.widget[data-collapsed] {
-  gap: 4px;
-}
-.w-caps {
-  display: flex;
-  gap: 6px;
-  min-height: 0;
-}
-.w-cap {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  border: 1px solid var(--wt-line);
-  border-radius: 6px;
-  background: var(--wt-track);
-  padding: 3px 6px 4px;
-}
-.w-cap-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px;
-}
-.w-cap-head i {
-  font-style: normal;
-  font-size: 8.5px;
-  font-weight: 700;
-  letter-spacing: 1.2px;
-  color: var(--wt-text-3);
-}
-.w-cap-head b {
-  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  border-radius: 13px;
+  box-shadow: inset 0 0 0 1px var(--line), inset 0 1px 0 color-mix(in srgb, var(--panel) 55%, transparent);
+  background: color-mix(in srgb, var(--panel) var(--opacity), transparent);
+  transition: background-color var(--t-fast) var(--ease), border-radius var(--t-med) var(--ease);
+  color: var(--text-1);
+  font: 12px/1 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  user-select: none;
+  white-space: nowrap;
+  cursor: default;
+}
+.widget * { box-sizing: border-box; }
+.widget.pill { border-radius: 24px; }
+.widget.bar { border-radius: 9px; }
+.face {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition: opacity var(--t-fast) var(--ease);
+  animation: reveal var(--t-med) var(--ease);
+}
+@keyframes reveal {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+.opacity-hud {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 20px;
+  padding: 5px 9px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--wt-text-1);
+  background: color-mix(in srgb, var(--text-1) 93%, transparent);
+  color: var(--panel);
+  pointer-events: none;
 }
-.w-cap svg {
-  display: block;
-  width: 100%;
-  height: 16px;
+.opacity-hud b { margin-left: 3px; }
+.hud-enter-active, .hud-leave-active {
+  transition: transform var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease);
 }
-
-.w-head {
+.hud-enter-from, .hud-leave-to {
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.95);
+}
+.card .face { padding: 8px 13px 10px; }
+.pill .face { padding: 7px 10px; display: flex; flex-direction: column; }
+b { font-family: var(--mono); font-weight: 600; }
+i { display: block; font-style: normal; }
+header, .actions, .bottom, .transfer, .readout, .bar .face, .metric {
   display: flex;
   align-items: center;
-  gap: 8px;
-  height: 20px;
 }
-.w-brand {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 2px;
-  color: var(--wt-text-2);
+header { height: 22px; gap: 6px; }
+strong { font-size: 13px; letter-spacing: 0.15px; }
+.pulse, button svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
 }
-.w-dot {
+.pulse, .bar-mode svg { width: 18px; height: 18px; color: var(--accent); }
+.status {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--wt-accent);
-  animation: w-blink 2.4s ease-in-out infinite;
+  background: var(--text-3);
 }
-@keyframes w-blink {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.35;
-  }
+.status.live { background: var(--green); animation: breathe 2.6s var(--ease) infinite; }
+@keyframes breathe { 50% { opacity: 0.42; } }
+.status.busy, .status.hot {
+  color: var(--orange);
+  background: currentColor;
+  animation: alert-pulse 1.45s var(--ease) infinite;
 }
-.w-mini {
-  margin-left: 2px;
-  font-size: 12px;
+.status.hot { color: var(--red); animation-duration: 1.1s; }
+@keyframes alert-pulse {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); }
+  to { box-shadow: 0 0 0 5px color-mix(in srgb, currentColor 0%, transparent); }
+}
+.profile {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--hover);
+  color: var(--accent);
+  font-size: 10px;
   font-weight: 600;
-  color: var(--wt-text-1);
-  font-variant-numeric: tabular-nums;
 }
-.w-actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 2px;
+.actions { margin-left: auto; }
+.actions, .bottom button {
   opacity: 0;
-  transition: opacity 0.13s;
+  transition: opacity var(--t-fast) var(--ease);
 }
-.widget:hover .w-actions {
-  opacity: 1;
-}
-.w-btn {
-  border: none;
-  background: transparent;
-  color: var(--wt-text-3);
-  width: 17px;
-  height: 17px;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: default;
+.widget:is(:hover, :focus-within) :is(.actions, .bottom button) { opacity: 1; }
+button {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  transition: background 0.13s, color 0.13s;
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background var(--t-fast), color var(--t-fast), transform var(--t-fast) var(--ease);
 }
-.w-btn:hover {
-  background: rgba(128, 128, 128, 0.18);
-  color: var(--wt-text-1);
+button:hover, button:focus-visible { background: var(--hover); color: var(--accent); }
+button:focus-visible { outline: 1px solid var(--accent); }
+button:active { transform: scale(0.96); }
+.hide:hover { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+
+.channels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+  column-gap: 6px;
 }
-.w-btn svg {
-  width: 9px;
-  height: 9px;
-  display: block;
-  transition: transform 0.18s cubic-bezier(0.3, 0.7, 0.4, 1);
+.card .channels { height: 54px; padding: 5px 0; }
+.channel {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 6px 8px 0;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  isolation: isolate;
+  overflow: hidden;
 }
-.w-btn svg.flip {
-  transform: rotate(180deg);
+.channel span {
+  color: var(--ink);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 13px;
+  letter-spacing: 0.4px;
+}
+.channel b { font-size: 12px; line-height: 13px; }
+.gpu-switch {
+  display: flex;
+  width: auto;
+  height: 17px;
+  margin: -2px 0 0 -3px;
+  padding: 0 3px;
+  gap: 3px;
+  color: var(--teal);
+  font: 600 11px/1 var(--mono);
+  border-radius: 4px;
+}
+.gpu-switch::after {
+  content: "";
+  width: 4px;
+  height: 4px;
+  border: solid currentColor;
+  border-width: 1px 1px 0 0;
+  transform: rotate(45deg);
+}
+.gpu-switch span { animation: switch-gpu var(--t-med) var(--ease); }
+@keyframes switch-gpu {
+  from { opacity: 0.4; transform: translateX(-3px); }
+}
+.metric .gpu-switch { margin-top: 0; margin-right: auto; }
+.channel .spark { position: absolute; inset: auto 0 1px; width: 100%; height: 22px; z-index: -1; }
+.pill .channels { flex: 1; column-gap: 0; }
+.pill .channel { padding: 5px 12px 0; background: transparent; border-radius: 0; }
+.pill .channel + .channel { box-shadow: inset 1px 0 var(--line); }
+.pill .spark { left: 8%; width: 84%; }
+.bottom { justify-content: space-between; height: 22px; }
+.transfer { gap: 12px; }
+.transfer b { display: flex; gap: 2px; font-size: 11px; }
+.transfer i { color: var(--green); }
+.transfer b + b i { color: var(--accent); }
+.metric { height: 23px; gap: 10px; }
+.metric > span:first-child { color: var(--text-2); font-weight: 500; font-size: 11.5px; margin-right: auto; }
+.metric b { min-width: 41px; text-align: right; white-space: pre; }
+.track { width: 42px; height: 4px; border-radius: 2px; background: var(--line); }
+.track i {
+  height: 100%;
+  border-radius: inherit;
+  background-image: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--panel) 30%, transparent) 76%, transparent);
+  transition: width var(--t-slow) var(--ease), background-color var(--t-slow) var(--ease);
 }
 
-.w-rows {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  justify-content: space-around;
-  min-height: 0;
+.bar .face { padding: 0 9px; gap: var(--bar-gap); }
+.bar .face > * { flex: none; position: relative; }
+.bar-mode { width: 20px; }
+.readout {
+  justify-content: space-between;
+  color: var(--text-2);
+  font: 700 10px/1 var(--mono);
 }
-.w-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 19px;
-  min-width: 0;
+.readout b { font-size: 12px; color: var(--text-1); transition: color var(--t-med) var(--ease); }
+.bar .transfer { gap: 0; justify-content: space-between; }
+.bar .transfer b { width: 45px; justify-content: space-between; }
+.bar .face > span + span::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--bar-gap) / -2);
+  height: 10px;
+  width: 1px;
+  background: var(--line);
 }
-.w-label {
-  flex: 0 0 auto;
-  color: var(--wt-text-3);
-  font-size: 10.5px;
-  min-width: 50px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+
+.widget[data-edge] { border-radius: 6px; }
+.widget[data-edge] .face, .widget[data-edge] .opacity-hud { opacity: 0; pointer-events: none; animation: none; }
+.widget[data-edge]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  height: min(36px, 60%);
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent);
+  animation: edge-glow 2.8s var(--ease) infinite;
 }
-.w-spark {
-  flex: 1 1 auto;
-  height: 22px;
-  min-width: 0;
+@keyframes edge-glow {
+  50% { opacity: 0.55; transform: translateY(-50%) scaleY(0.84); }
 }
-.w-spark svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-.w-bar {
-  flex: 1 1 auto;
-  height: 3px;
-  border-radius: 1.5px;
-  background: var(--wt-track);
-  overflow: hidden;
-  min-width: 0;
-}
-.w-bar i {
-  display: block;
-  height: 100%;
-  border-radius: 1.5px;
-  /* 悬浮窗独立 webview，写字面值 */
-  transition: width 0.4s cubic-bezier(0.3, 0.7, 0.4, 1), background 0.4s;
-}
-.w-val {
-  flex: 0 0 auto;
-  margin-left: auto;
-  font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  font-size: 11.5px;
-  white-space: nowrap;
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.widget[data-edge="left"]::after { right: 3px; }
+.widget[data-edge="right"]::after { left: 3px; }
+@media (prefers-reduced-motion: reduce) {
+  .widget, .widget *, .widget[data-edge]::after { transition: none !important; animation: none !important; }
 }
 </style>

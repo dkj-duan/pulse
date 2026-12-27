@@ -1,980 +1,674 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, TransitionGroup, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { Menu, MenuItem } from "@tauri-apps/api/menu";
-import type { ProcInfo } from "../types";
-import { store } from "../store";
-import { fmtBytes, fmtSpeed, pctColor } from "../utils";
 import { t } from "../i18n";
+import { clearProcessDrill, etwAvailable, navState } from "../store";
+import type { ConnInfo, ProcInfo } from "../types";
+import { fmtBytes, fmtSpeed, fmtSpeedCompact, parsePort, pctColor } from "../utils";
+import ProcessInspector from "./process/ProcessInspector.vue";
 import Seg from "./Seg.vue";
 
-type SortKey = "cpu" | "mem" | "disk" | "net";
-
-const SORTS: { key: SortKey; label: string }[] = [
-  { key: "cpu", label: "CPU" },
-  { key: "mem", label: "内存" },
-  { key: "disk", label: "磁盘" },
-  { key: "net", label: "网络" },
-];
-const sortOptions = computed(() => SORTS.map((s) => ({ value: s.key, label: t(`proc.sort.${s.key}`) })));
-
-/* 每进程网速:管理员走 ETW(全量),普通权限仅统计 TCP */
-const etwActive = ref(false);
-const netAvail = ref(true);
-
-const procs = ref<ProcInfo[]>([]);
-const sortBy = ref<SortKey>("cpu");
+const metrics = ["cpu", "mem", "disk", "net"] as const;
+type Metric = typeof metrics[number];
+type Values = Record<Metric, number>;
+const sortBy = ref<Metric>("cpu");
+const view = ref<"tree" | "flat">("tree");
+const sortOptions = computed(() => metrics.map(value => ({ value, label: t("proc.sort." + value) })));
+const viewOptions = computed(() => (["tree", "flat"] as const).map(value => ({ value, label: t("proc.view." + value) })));
 const search = ref("");
-const confirmPid = ref<number | null>(null);
+const query = computed(() => search.value.trim().toLowerCase());
+const filter = ref<"all" | "leaking">("all");
+const filterOptions = computed(() => (["all", "leaking"] as const).map(value => ({ value, label: t("proc.filter." + value) })));
+const grouped = computed(() => view.value === "tree" && !query.value && filter.value === "all");
+const expanded = reactive(new Set<number>());
+const selected = ref<number | null>(null);
+const confirm = shallowRef<{ p: ProcInfo; tree: boolean } | null>(null);
+const listEl = ref<HTMLElement>();
 const error = ref("");
-/* 已被暂停的进程（NtSuspendProcess，前端记账用于菜单文案与标记） */
-const suspended = ref(new Set<number>());
+const listError = ref("");
+const portError = ref("");
+const loaded = ref(false);
+const frozen = ref(false);
+const growing = (p: ProcInfo) => p.memTrend === "leaking" || p.memTrend === "rising";
+const growthLabel = (p: ProcInfo) => t(p.memTrend === "leaking" ? "proc.memLeaking" : "proc.memRising") + " · +" + fmtBytes(p.memGrowthBytes);
 
-/* 行右键菜单：打开文件位置 / 暂停恢复 / 结束进程 / 结束进程树 */
-async function showMenu(e: MouseEvent, row: Row): Promise<void> {
-  e.preventDefault();
-  const items = [];
-  if (row.p.path) {
-    items.push(
-      await MenuItem.new({
-        text: t("common.openLocation"),
-        action: () => {
-          void invoke("open_file_location", { path: row.p.path }).catch((err) => (error.value = String(err)));
-        },
-      })
-    );
-  }
-  const isSus = suspended.value.has(row.p.pid);
-  items.push(
-    await MenuItem.new({
-      text: isSus ? t("common.resume") : t("common.pause"),
-      action: () => {
-        void invoke(isSus ? "resume_process" : "suspend_process", { pid: row.p.pid })
-          .then(() => {
-            const next = new Set(suspended.value);
-            if (isSus) next.delete(row.p.pid);
-            else next.add(row.p.pid);
-            suspended.value = next;
-          })
-          .catch((err) => (error.value = String(err)));
-      },
-    })
-  );
-  items.push(
-    await MenuItem.new({
-      text: t("common.kill"),
-      action: () => {
-        confirmPid.value = row.p.pid;
-      },
-    })
-  );
-  items.push(
-    await MenuItem.new({
-      text: t("common.killTree"),
-      action: () => {
-        void invoke("kill_process_tree", { pid: row.p.pid })
-          .then(() => refresh())
-          .catch((err) => (error.value = String(err)));
-      },
-    })
-  );
-  const menu = await Menu.new({ items });
-  void menu.popup();
-}
-const iconCache = reactive(new Map<string, string | null>());
-const expanded = ref(new Set<number>());
-let timer: ReturnType<typeof setInterval> | null = null;
-
-async function refresh(): Promise<void> {
-  if (typeof document !== "undefined" && document.hidden) return;
-  try {
-    procs.value = await invoke<ProcInfo[]>("get_processes", {
-      sortBy: sortBy.value,
-      desc: true,
-    });
-    error.value = "";
-  } catch (e) {
-    error.value = String(e);
-  }
+interface Entry {
+  p: ProcInfo;
+  parent?: Entry;
+  children: Entry[];
+  app: boolean;
+  count: number;
+  own: Values;
+  sum: Values;
+  ownEma: Values;
+  sumEma: Values;
 }
 
-onMounted(() => {
-  refresh();
-  timer = setInterval(refresh, 2000);
-  void invoke<boolean>("nettrace_available")
-    .then((v) => (etwActive.value = v))
-    .catch(() => {});
-  loadConns();
-  connTimer = setInterval(loadConns, 5000);
-});
-let connTimer: ReturnType<typeof setInterval> | null = null;
-const connPorts = ref(new Map<number, Set<number>>()); // 端口 -> 占用它的 pid 集合
-const procPorts = ref(new Map<number, number[]>()); // pid -> 端口列表(监听在前,供端口列显示)
-
-async function loadConns(): Promise<void> {
-  try {
-    const conns = await invoke<
-      { pid: number; local: string; remote: string; state: string }[]
-    >("get_netstat_connections");
-    const map = new Map<number, Set<number>>();
-    const byPid = new Map<number, Set<number>>();
-    const listening = new Map<number, Set<number>>();
-    for (const c of conns) {
-      const localPort = Number(c.local.split(":").pop());
-      const remotePort = Number(c.remote.split(":").pop());
-      for (const port of [localPort, remotePort]) {
-        if (!port) continue;
-        let set = map.get(port);
-        if (!set) {
-          set = new Set();
-          map.set(port, set);
-        }
-        set.add(c.pid);
-        let ps = byPid.get(c.pid);
-        if (!ps) {
-          ps = new Set();
-          byPid.set(c.pid, ps);
-        }
-        ps.add(port);
-      }
-      if (c.state === "LISTENING" && localPort) {
-        let ls = listening.get(c.pid);
-        if (!ls) {
-          ls = new Set();
-          listening.set(c.pid, ls);
-        }
-        ls.add(localPort);
-      }
-    }
-    connPorts.value = map;
-    const merged = new Map<number, number[]>();
-    for (const [pid, ps] of byPid) {
-      const ls = listening.get(pid);
-      merged.set(pid, [
-        ...([...(ls ?? [])].sort((a, b) => a - b)),
-        ...([...ps].filter((q) => !ls?.has(q)).sort((a, b) => a - b)),
-      ]);
-    }
-    procPorts.value = merged;
-  } catch (e) {
-    error.value = "连接表加载失败: " + String(e);
-  }
-}
-/* 端口列:最多展示 3 个,余量以 +N 汇总,悬停看全量 */
-const PORTS_MAX = 3;
-
-function portsOf(pid: number): number[] {
-  return procPorts.value.get(pid) ?? [];
+function smooth(now: Values, prev?: Values): Values {
+  if (!prev) return now;
+  const next = { ...now };
+  for (const key of metrics) next[key] = prev[key] * 0.6 + now[key] * 0.4;
+  return next;
 }
 
-function fmtPorts(pid: number): string {
-  const list = portsOf(pid);
-  if (list.length === 0) return "";
-  const head = list.slice(0, PORTS_MAX).join(", ");
-  return list.length > PORTS_MAX ? `${head} +${list.length - PORTS_MAX}` : head;
+const entries = shallowRef(new Map<number, Entry>());
+function sameProcess(a: ProcInfo, b?: ProcInfo) {
+  return a.pid === b?.pid && a.name === b.name && a.path === b.path;
 }
 
-onBeforeUnmount(() => {
-  if (connTimer) clearInterval(connTimer);
-});
-onBeforeUnmount(() => {
-  if (timer) clearInterval(timer);
-});
-
-function toggle(pid: number): void {
-  const next = new Set(expanded.value);
-  if (next.has(pid)) next.delete(pid);
-  else next.add(pid);
-  expanded.value = next;
-}
-
-/* ---------------- 占用值指数平滑：让排序不再随采样抖动 ---------------- */
-
-interface Vals {
-  cpu: number;
-  mem: number;
-  disk: number;
-  net: number;
-}
-
-const ownSmooth = ref(new Map<number, Vals>());
-
-watch(procs, (list) => {
-  const m = new Map(ownSmooth.value);
+// 每次快照只建立一次森林。父 PID 可能已被重用，先切断回边，再从根向下确定应用归属。
+function snapshot(list: ProcInfo[]) {
+  const map = new Map<number, Entry>();
   for (const p of list) {
-    const cur: Vals = {
-      cpu: p.cpu,
-      mem: p.mem,
-      disk: p.diskRead + p.diskWrite,
-      net: p.netRx + p.netTx,
-    };
-    const prev = m.get(p.pid);
-    m.set(
-      p.pid,
-      prev
-        ? {
-            cpu: prev.cpu * 0.6 + cur.cpu * 0.4,
-            mem: prev.mem * 0.6 + cur.mem * 0.4,
-            disk: prev.disk * 0.6 + cur.disk * 0.4,
-            net: prev.net * 0.6 + cur.net * 0.4,
-          }
-        : cur
-    );
+    const own = { cpu: p.cpu, mem: p.mem, disk: p.diskRead + p.diskWrite, net: p.netRx + p.netTx };
+    const sum = { ...own };
+    map.set(p.pid, { p, children: [], app: false, count: 1, own, sum, ownEma: own, sumEma: sum });
   }
-  if (m.size > 3000) {
-    const keep = new Set(list.map((p) => p.pid));
-    for (const k of [...m.keys()]) if (!keep.has(k)) m.delete(k);
-  }
-  ownSmooth.value = m;
-});
-
-/* ---------------- 树结构 + 子树聚合（原始值） ---------------- */
-
-/* 有可见窗口的进程 = 独立应用(任务管理器同规则,不看祖先) */
-const windowSet = computed(() => new Set(procs.value.filter((p) => p.hasWindow).map((p) => p.pid)));
-
-const tree = computed(() => {
-  const byid = new Map<number, ProcInfo>();
-  for (const p of procs.value) byid.set(p.pid, p);
-  const kids = new Map<number, ProcInfo[]>();
-  for (const p of procs.value) {
-    if (p.parentPid != null && p.parentPid !== p.pid && byid.has(p.parentPid)) {
-      const arr = kids.get(p.parentPid) ?? [];
-      arr.push(p);
-      kids.set(p.parentPid, arr);
+  const ordered: Entry[] = [];
+  const seen = new Set<Entry>();
+  for (const entry of map.values()) {
+    const chain: Entry[] = [];
+    let node: Entry | undefined = entry;
+    while (node && !seen.has(node)) {
+      chain.push(node);
+      seen.add(node);
+      node = node.p.parentPid == null ? undefined : map.get(node.p.parentPid);
     }
-  }
-  // 子树聚合（含进程数），带环保护
-  const agg = new Map<number, { cpu: number; mem: number; disk: number; net: number; size: number }>();
-  const inProgress = new Set<number>();
-  const calc = (
-    p: ProcInfo
-  ): { cpu: number; mem: number; disk: number; net: number; size: number } => {
-    const cached = agg.get(p.pid);
-    if (cached) return cached;
-    if (inProgress.has(p.pid))
-      return {
-        cpu: p.cpu,
-        mem: p.mem,
-        disk: p.diskRead + p.diskWrite,
-        net: p.netRx + p.netTx,
-        size: 1,
-      };
-    inProgress.add(p.pid);
-    let cpu = p.cpu;
-    let mem = p.mem;
-    let disk = p.diskRead + p.diskWrite;
-    let net = p.netRx + p.netTx;
-    let size = 1;
-    for (const c of kids.get(p.pid) ?? []) {
-      const t = calc(c);
-      cpu += t.cpu;
-      mem += t.mem;
-      disk += t.disk;
-      net += t.net;
-      size += t.size;
-    }
-    inProgress.delete(p.pid);
-    const v = { cpu, mem, disk, net, size };
-    agg.set(p.pid, v);
-    return v;
-  };
-  for (const p of procs.value) calc(p);
-  return { byid, kids, agg };
-});
-
-/* ---------------- 应用 = 拥有可见顶层窗口的进程(任务管理器同规则,不看祖先) ---------------- */
-
-const appRoots = computed<ProcInfo[]>(() => procs.value.filter((p) => p.hasWindow));
-
-const appMembers = computed(() => {
-  const { kids } = tree.value;
-  const members = new Map<number, number>(); // pid -> 所属应用根
-  for (const root of appRoots.value) {
-    const walk = (pid: number): void => {
-      members.set(pid, root.pid);
-      for (const c of kids.get(pid) ?? []) {
-        if (windowSet.value.has(c.pid)) continue; // 独立应用,不并入
-        walk(c.pid);
+    let parent = node && !chain.includes(node) ? node : undefined;
+    for (const child of chain.reverse()) {
+      child.app = !!parent?.app || child.p.hasWindow;
+      // 无窗口启动器与独立应用分组分开，避免同一进程在两组重复计入。
+      if (parent?.app === child.app) {
+        child.parent = parent;
+        parent.children.push(child);
       }
-    };
-    walk(root.pid);
+      ordered.push(child);
+      parent = child;
+    }
   }
-  return members;
+  for (const entry of ordered.reverse()) {
+    const { p, parent, sum, own } = entry;
+    const prior = entries.value.get(p.pid);
+    if (prior && sameProcess(p, prior.p)) {
+      entry.ownEma = smooth(own, prior.ownEma);
+      entry.sumEma = smooth(sum, prior.sumEma);
+    } else {
+      expanded.delete(p.pid);
+      overrides.delete(p.pid);
+    }
+    if (parent) {
+      parent.count += entry.count;
+      for (const key of metrics) parent.sum[key] += sum[key];
+    }
+  }
+  for (const pid of expanded) if (!map.has(pid)) expanded.delete(pid);
+  for (const [pid, change] of overrides) {
+    const p = map.get(pid)?.p;
+    if (!p || change.until < Date.now() || (p.status === "suspended") === change.paused) overrides.delete(pid);
+  }
+  const pending = confirm.value?.p;
+  if (pending && !sameProcess(pending, map.get(pending.pid)?.p)) confirm.value = null;
+  entries.value = map;
+}
+
+const all = computed(() => [...entries.value.values()]);
+const growth = computed(() => {
+  const matches = all.value.filter(({ p }) => growing(p));
+  return { count: matches.length, alert: matches.some(({ p }) => p.memTrend === "leaking") };
 });
-
-/* 应用分组聚合值的平滑（排序稳定） */
-const appSmooth = ref(new Map<number, Vals>());
-
-watch([appRoots, tree], () => {
-  const { agg } = tree.value;
-  const m = new Map(appSmooth.value);
-  for (const root of appRoots.value) {
-    const raw = agg.get(root.pid) ?? {
-      cpu: root.cpu,
-      mem: root.mem,
-      disk: root.diskRead + root.diskWrite,
-      net: root.netRx + root.netTx,
-      size: 1,
-    };
-    const prev = m.get(root.pid);
-    m.set(
-      root.pid,
-      prev
-        ? {
-            cpu: prev.cpu * 0.6 + raw.cpu * 0.4,
-            mem: prev.mem * 0.6 + raw.mem * 0.4,
-            disk: prev.disk * 0.6 + raw.disk * 0.4,
-            net: prev.net * 0.6 + raw.net * 0.4,
-          }
-        : { cpu: raw.cpu, mem: raw.mem, disk: raw.disk, net: raw.net }
-    );
+const apps = computed(() => all.value.filter(e => e.app && !e.parent));
+const background = computed(() => all.value.filter(e => !e.app));
+const ports = shallowRef(new Map<number, number[]>());
+function matches({ p }: Entry) {
+  if (filter.value === "leaking" && !growing(p)) return false;
+  const q = query.value;
+  if (!q) return true;
+  if (/^:?\d+$/.test(q)) {
+    const port = Number(q.replace(/^:/, ""));
+    return (!q.startsWith(":") && p.pid === port) || ports.value.get(p.pid)?.includes(port);
   }
-  if (m.size > 500) {
-    const keep = new Set(appRoots.value.map((r) => r.pid));
-    for (const k of [...m.keys()]) if (!keep.has(k)) m.delete(k);
-  }
-  appSmooth.value = m;
-});
-
-/* ---------------- 行构建 ---------------- */
+  return [p.name, p.display, p.path, p.company].some(v => v?.toLowerCase().includes(q));
+}
 
 interface Row {
   p: ProcInfo;
   depth: number;
-  childCount: number;
-  isApp: boolean;
-  groupSize: number;
-  display: Vals;
+  count: number;
+  values: Values;
 }
-
-const searching = computed(() => search.value.trim().length > 0);
-
-function ownVals(p: ProcInfo): Vals {
-  return (
-    ownSmooth.value.get(p.pid) ?? {
-      cpu: p.cpu,
-      mem: p.mem,
-      disk: p.diskRead + p.diskWrite,
-      net: p.netRx + p.netTx,
-    }
-  );
-}
-
-const sortValOf = (d: Vals): number =>
-  sortBy.value === "cpu"
-    ? d.cpu
-    : sortBy.value === "mem"
-      ? d.mem
-      : sortBy.value === "net"
-        ? d.net
-        : d.disk;
-
-const appRows = computed<Row[]>(() => {
-  const { kids, agg } = tree.value;
-  const sorted = [...appRoots.value].sort((a, b) => {
-    const da = appSmooth.value.get(a.pid);
-    const db = appSmooth.value.get(b.pid);
-    return (db?.[sortBy.value] ?? 0) - (da?.[sortBy.value] ?? 0);
-  });
-  const rows: Row[] = [];
-  for (const root of sorted) {
-    const d =
-      appSmooth.value.get(root.pid) ??
-      ({
-        cpu: root.cpu,
-        mem: root.mem,
-        disk: root.diskRead + root.diskWrite,
-        net: root.netRx + root.netTx,
-      } as Vals);
-    const size = agg.get(root.pid)?.size ?? 1;
-    rows.push({ p: root, depth: 0, childCount: size - 1, isApp: true, groupSize: size, display: d });
-    if (expanded.value.has(root.pid)) {
-      const walk = (pid: number, depth: number): void => {
-        for (const c of kids.get(pid) ?? []) {
-          if (windowSet.value.has(c.pid)) continue; // 独立应用有自己的分组
-          rows.push({
-            p: c,
-            depth,
-            childCount: (kids.get(c.pid) ?? []).length,
-            isApp: false,
-            groupSize: 1,
-            display: ownVals(c),
-          });
-          walk(c.pid, depth + 1);
-        }
-      };
-      walk(root.pid, 1);
-    }
-  }
-  return rows;
-});
-
-/* Windows 自身的系统进程(任务管理器单列一组) */
-const WINDOWS_PROCS = new Set([
-  "system",
-  "system idle process",
-  "memory compression",
-  "registry",
-  "secure system",
-  "smss.exe",
-  "csrss.exe",
-  "wininit.exe",
-  "winlogon.exe",
-  "services.exe",
-  "lsass.exe",
-  "lsaiso.exe",
-  "svchost.exe",
-  "dwm.exe",
-  "fontdrvhost.exe",
-  "sihost.exe",
-  "ctfmon.exe",
-]);
-
-const windowsRows = computed<Row[]>(() => {
-  const members = appMembers.value;
-  const list = procs.value.filter(
-    (p) => !members.has(p.pid) && WINDOWS_PROCS.has(p.name.toLowerCase())
-  );
-  const rows: Row[] = list.map((p) => ({
-    p,
-    depth: 0,
-    childCount: (tree.value.kids.get(p.pid) ?? []).length,
-    isApp: false,
-    groupSize: 1,
-    display: ownVals(p),
-  }));
-  rows.sort((a, b) => sortValOf(b.display) - sortValOf(a.display));
-  return rows;
-});
-
-const bgRows = computed<Row[]>(() => {
-  const { kids } = tree.value;
-  const members = appMembers.value;
-  const inBg = procs.value.filter(
-    (p) => !members.has(p.pid) && !WINDOWS_PROCS.has(p.name.toLowerCase())
-  );
-  const bgSet = new Set(inBg.map((p) => p.pid));
-  const roots = inBg.filter((p) => p.parentPid == null || !bgSet.has(p.parentPid));
-  const sorter = (a: ProcInfo, b: ProcInfo): number =>
-    sortValOf(ownVals(b)) - sortValOf(ownVals(a));
-  roots.sort(sorter);
-  const rows: Row[] = [];
-  const walk = (p: ProcInfo, depth: number): void => {
-    const kk = (kids.get(p.pid) ?? []).filter((c) => bgSet.has(c.pid)).sort(sorter);
-    rows.push({ p, depth, childCount: kk.length, isApp: false, groupSize: 1, display: ownVals(p) });
-    if (kk.length && expanded.value.has(p.pid)) {
-      for (const c of kk) walk(c, depth + 1);
-    }
-  };
-  for (const r of roots) walk(r, 0);
-  return rows;
-});
-
-const searchRows = computed<Row[]>(() => {
-  const q = search.value.trim().toLowerCase();
-  if (!q) return [];
-  // 纯数字 = PID 或端口「精确」匹配;否则按进程名子串匹配
-  const isNumeric = /^\d+$/.test(q);
-  const qNum = isNumeric ? Number(q) : 0;
-  const portPids = isNumeric ? connPorts.value.get(qNum) : undefined; // 占用该端口的 pid 集合
-  return procs.value
-    .filter((p) => {
-      if (isNumeric) {
-        // 命中:PID 恰好等于查询值,或该进程占用了查询的端口
-        return p.pid === qNum || (portPids != null && portPids.has(p.pid));
+const groups = computed(() => {
+  const tree = grouped.value;
+  const sort = sortBy.value;
+  const score = (entry: Entry) => (tree ? entry.sumEma : entry.ownEma)[sort];
+  const compare = (a: Entry, b: Entry) => score(b) - score(a) || a.p.pid - b.p.pid;
+  function flatten(roots: Entry[]) {
+    const rows: Row[] = [];
+    function walk(entry: Entry, depth: number) {
+      const { p, count, children, own, sum } = entry;
+      rows.push({ p, depth, count: tree ? count : 1, values: tree ? sum : own });
+      if (tree && expanded.has(p.pid)) {
+        for (const child of [...children].sort(compare)) walk(child, depth + 1);
       }
-      return p.name.toLowerCase().includes(q);
-    })
-    .map((p) => ({
-      p,
-      depth: 0,
-      childCount: (tree.value.kids.get(p.pid) ?? []).length,
-      isApp: false,
-      groupSize: 1,
-      display: ownVals(p),
-    }));
+    }
+    for (const root of [...roots].sort(compare)) walk(root, 0);
+    return rows;
+  }
+  if (!tree) return [{ key: "", count: 0, rows: flatten(all.value.filter(matches)), offset: 0 }];
+  const appRows = flatten(apps.value);
+  return [
+    { key: "common.app", count: apps.value.length, rows: appRows, offset: 1 },
+    { key: "common.background", count: background.value.length, rows: flatten(background.value.filter(e => !e.parent)), offset: appRows.length + 2 },
+  ];
 });
 
-const rows = computed<Row[]>(() => (searching.value ? searchRows.value : appRows.value));
-const bgVisible = computed(() => !searching.value);
-
-/* ---------------- 图标懒加载 ---------------- */
-
-watch(rows, async (r) => {
-  const missing: string[] = [];
-  for (const row of r) {
-    const path = row.p.path;
-    if (path && !iconCache.has(path) && !missing.includes(path)) missing.push(path);
-  }
-  if (missing.length === 0) return;
-  for (const m of missing) iconCache.set(m, null);
-  try {
-    const res = await invoke<Record<string, string | null>>("get_icons", { paths: missing });
-    for (const [k, v] of Object.entries(res)) iconCache.set(k, v ?? null);
-  } catch {
-    for (const m of missing) iconCache.set(m, null);
-  }
-});
-
-const visibleRows = computed(() => rows.value.slice(0, 400));
-
-/* ---------------- 其他 ---------------- */
-
-const totals = computed(() => ({
-  cpu: store.latest?.cpuTotal ?? 0,
-  mem: store.latest?.memUsed ?? 0,
-  disk: store.latest?.diskReadBps ?? 0,
+// 分组标题与进程行等高，offset 是每组首个进程相对于表体起点的行号。
+const rowHeight = 34;
+const buffer = 15;
+const firstRow = ref(0);
+const viewport = ref(0);
+const rowCount = computed(() => groups.value.reduce((n, group) => n + group.rows.length, 0));
+const virtual = computed(() => rowCount.value > 100);
+const visibleGroups = computed(() => groups.value.map(group => {
+  if (!virtual.value) return { ...group, before: 0, after: 0 };
+  const { rows, offset } = group;
+  const first = firstRow.value - offset;
+  const start = Math.max(0, Math.min(rows.length, first - buffer));
+  const end = Math.max(0, Math.min(rows.length, first + viewport.value + buffer));
+  return { ...group, rows: rows.slice(start, end), before: start * rowHeight, after: (rows.length - end) * rowHeight };
 }));
+function syncScroll() {
+  firstRow.value = Math.floor((listEl.value?.scrollTop ?? 0) / rowHeight);
+}
+let sizeObserver: ResizeObserver;
+function toggle(pid: number) {
+  if (expanded.has(pid)) expanded.delete(pid);
+  else expanded.add(pid);
+}
 
-async function kill(pid: number): Promise<void> {
+let revealPid: number | null = null;
+async function reveal() {
+  const pid = revealPid;
+  if (pid == null || !entries.value.has(pid)) return;
+  let parent = entries.value.get(pid)?.parent;
+  while (parent) {
+    expanded.add(parent.p.pid);
+    parent = parent.parent;
+  }
+  await nextTick();
+  if (pid !== revealPid) return;
+  const list = listEl.value;
+  if (!list) return;
+  for (const group of groups.value) {
+    const index = group.rows.findIndex(row => row.p.pid === pid);
+    if (index < 0) continue;
+    // 离屏行尚未挂载，直接定位到目标行中心，预留吸顶表头。
+    list.scrollTop = (group.offset + index + 1) * rowHeight - list.clientHeight / 2;
+    syncScroll();
+    revealPid = null;
+    break;
+  }
+}
+function select(pid: number | null, jump = false) {
+  confirm.value = null;
+  selected.value = pid;
+  revealPid = jump ? pid : null;
+  if (jump) void reveal();
+}
+function parentJump(pid: number) {
+  filter.value = "all";
+  search.value = "";
+  select(pid, true);
+}
+watch([view, query, sortBy, filter], () => {
+  confirm.value = null;
+  listEl.value?.scrollTo(0, 0);
+  syncScroll();
+});
+watch(() => navState.processDrill, target => {
+  if (!target) return;
+  filter.value = "all";
+  if (target.sortBy) sortBy.value = target.sortBy;
+  search.value = target.search ?? "";
+  select(target.pid ?? null, target.pid != null);
+  clearProcessDrill();
+}, { immediate: true });
+
+// 同一时间最多各有一个请求，最小化到托盘时停止轮询。
+let listing = false, connecting = false, disposed = false;
+let generation = 0;
+function toggleFreeze() {
+  if (!loaded.value) return;
+  frozen.value = !frozen.value;
+  frozenOverrides = frozen.value ? new Map(overrides) : undefined;
+  generation++;
+  confirm.value = null;
+  visibility();
+}
+function shortcut(event: KeyboardEvent) {
+  if (event.code !== "Space" || event.defaultPrevented || event.isComposing ||
+      event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || navState.cmdOpen || navState.page !== "process") return;
+  const el = event.target;
+  if (el instanceof HTMLElement && (el.isContentEditable || el.closest("input, textarea, select, .inspector button"))) return;
+  event.preventDefault();
+  if (!event.repeat) toggleFreeze();
+}
+async function refresh() {
+  if (disposed || document.hidden || frozen.value || listing) return;
+  const request = generation;
+  listing = true;
   try {
-    const ok = await invoke<boolean>("kill_process", { pid });
-    if (!ok) error.value = `结束进程 ${pid} 失败（可能权限不足）`;
+    const data = await invoke<ProcInfo[]>("get_processes", { sortBy: sortBy.value, desc: true });
+    if (disposed || document.hidden || request !== generation) return;
+    snapshot(data);
+    listError.value = "";
+    loaded.value = true;
+    void reveal();
+  } catch (e) {
+    if (request === generation) listError.value = String(e);
+  } finally {
+    listing = false;
+    if (request !== generation) void refresh();
+  }
+}
+async function loadPorts() {
+  if (disposed || document.hidden || frozen.value || connecting) return;
+  const request = generation;
+  connecting = true;
+  try {
+    const data = await invoke<ConnInfo[]>("get_netstat_connections");
+    if (disposed || document.hidden || request !== generation) return;
+    const byPid = new Map<number, Set<number>>();
+    for (const c of data) {
+      const set = byPid.get(c.pid) ?? new Set<number>();
+      for (const addr of [c.local, c.remote]) {
+        const n = parsePort(addr);
+        if (n) set.add(n);
+      }
+      byPid.set(c.pid, set);
+    }
+    ports.value = new Map([...byPid].map(([pid, set]) => [pid, [...set].sort((a, b) => a - b)]));
+    portError.value = "";
+    void reveal();
+  } catch (e) {
+    if (request === generation) portError.value = String(e);
+  } finally {
+    connecting = false;
+    if (request !== generation) void loadPorts();
+  }
+}
+
+// 只向后端索取进入列表视口的图标，合并同一帧内的重复路径。
+const icons = reactive(new Map<string, string | null>());
+const pendingIcons = new Set<string>();
+let observer: IntersectionObserver;
+let frame = 0;
+function loadIcon(path?: string | null) {
+  if (!path || icons.has(path) || disposed || document.hidden) return;
+  pendingIcons.add(path);
+  if (frame) return;
+  frame = requestAnimationFrame(async () => {
+    frame = 0;
+    if (disposed || document.hidden) return;
+    const paths = [...pendingIcons];
+    pendingIcons.clear();
+    for (const path of paths) icons.set(path, null);
+    try {
+      const result = await invoke<Record<string, string | null>>("get_icons", { paths });
+      for (const path of paths) icons.set(path, result[path] ?? null);
+    } catch {
+      for (const path of paths) icons.delete(path);
+    }
+  });
+}
+const current = computed(() => selected.value == null ? undefined : entries.value.get(selected.value)?.p);
+watch(() => current.value?.path, path => loadIcon(path));
+const vIcon = {
+  mounted(el: HTMLElement) { observer?.observe(el); },
+  unmounted(el: HTMLElement) { observer?.unobserve(el); },
+};
+let listTimer: number | undefined, portTimer: number | undefined;
+function visibility() {
+  clearInterval(listTimer);
+  clearInterval(portTimer);
+  if (document.hidden) return;
+  loadIcon(current.value?.path);
+  for (const path of pendingIcons) loadIcon(path);
+  if (frozen.value) return;
+  void refresh();
+  void loadPorts();
+  listTimer = window.setInterval(refresh, 2000);
+  portTimer = window.setInterval(loadPorts, 5000);
+}
+onMounted(() => {
+  document.addEventListener("keydown", shortcut);
+  sizeObserver = new ResizeObserver(([entry]) => {
+    // 表头占一行，向上取整后再覆盖底部不完整的行。
+    viewport.value = Math.ceil(entry.contentRect.height / rowHeight);
+    syncScroll();
+  });
+  if (listEl.value) sizeObserver.observe(listEl.value);
+  observer = new IntersectionObserver(changes => {
+    for (const change of changes) {
+      if (change.isIntersecting) loadIcon((change.target as HTMLElement).dataset.path);
+    }
+  }, { root: listEl.value, rootMargin: "120px" });
+  document.addEventListener("visibilitychange", visibility);
+  visibility();
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  document.removeEventListener("keydown", shortcut);
+  sizeObserver?.disconnect();
+  observer?.disconnect();
+  cancelAnimationFrame(frame);
+  clearInterval(listTimer);
+  clearInterval(portTimer);
+  document.removeEventListener("visibilitychange", visibility);
+  releaseMenu();
+});
+
+const busy = reactive(new Set<number>());
+const overrides = reactive(new Map<number, { paused: boolean; until: number }>());
+let frozenOverrides: ReadonlyMap<number, { paused: boolean }> | undefined;
+function suspended(p: ProcInfo) {
+  return (frozenOverrides ?? overrides).get(p.pid)?.paused ?? (p.status === "suspended");
+}
+async function pause(pid: number, paused: boolean) {
+  if (busy.has(pid)) return;
+  busy.add(pid);
+  try {
+    await invoke(paused ? "suspend_process" : "resume_process", { pid });
+    if (!frozen.value) overrides.set(pid, { paused, until: Date.now() + 4000 });
+    void refresh();
   } catch (e) {
     error.value = String(e);
   } finally {
-    confirmPid.value = null;
-    refresh();
+    busy.delete(pid);
+  }
+}
+async function end(pid: number, tree: boolean) {
+  if (busy.has(pid)) return;
+  busy.add(pid);
+  confirm.value = null;
+  try {
+    if (tree) await invoke("kill_process_tree", { pid });
+    else if (!await invoke<boolean>("kill_process", { pid })) throw new Error(`${t("common.kill")} · PID ${pid}`);
+    if (selected.value === pid) select(null);
+    void refresh();
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.delete(pid);
+  }
+}
+async function openLocation(path: string) {
+  try {
+    await invoke("open_file_location", { path });
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+
+let menu: Menu | undefined;
+let menuItems: MenuItem[] = [];
+function releaseMenu() {
+  void menu?.close().catch(() => {});
+  menu = undefined;
+  for (const item of menuItems) void item.close().catch(() => {});
+  menuItems = [];
+}
+async function showMenu(p: ProcInfo) {
+  releaseMenu();
+  const { pid, path } = p;
+  const paused = suspended(p);
+  const enabled = !frozen.value && !busy.has(pid) && pid > 0;
+  try {
+    for (const options of [
+      { text: t("common.inspect"), action: () => select(pid) },
+      { text: t("common.openLocation"), enabled: !!path, action: () => path && openLocation(path) },
+      { text: t(paused ? "common.resume" : "common.pause"), enabled, action: () => pause(pid, !paused) },
+      { text: t("common.kill"), enabled, action: () => { confirm.value = { p, tree: false }; } },
+      { text: t("common.killTree"), enabled, action: () => { confirm.value = { p, tree: true }; } },
+    ]) menuItems.push(await MenuItem.new(options));
+    menu = await Menu.new({ items: menuItems });
+    if (disposed) releaseMenu();
+    else await menu.popup();
+  } catch (e) {
+    releaseMenu();
+    error.value = String(e);
   }
 }
 </script>
 
 <template>
-  <div class="page rise">
+  <div class="page rise processes" @keydown.esc="confirm ? confirm = null : select(null)">
     <header class="toolbar">
-      <h1>进程</h1>
-      <span class="t-sub">{{ procs.length }} · {{ appRows.length }} {{ t("common.app") }}<span v-if="!etwActive"> · {{ t("proc.netHint") }}</span></span>
-      <div class="t-right">
-        <input v-model="search" class="search" type="text" :placeholder="t('proc.search')" />
-        <Seg v-model="sortBy" :options="sortOptions" />
-      </div>
+      <h1>{{ t('proc.title') }}</h1>
+      <span class="t-sub mono">{{ t("proc.summary", { apps: apps.length, bg: background.length, total: all.length }) }}</span>
+      <span class="badge source" :class="{ green: etwAvailable }" :title="t(etwAvailable ? 'proc.netEtw' : 'proc.netTcp')">{{ t(etwAvailable ? "proc.netEtw" : "proc.netTcp") }}</span>
+      <input v-model="search" class="search" type="search" :placeholder="t('proc.searchPlaceholder')" :aria-label="t('proc.searchPlaceholder')" />
     </header>
-
     <div class="page-body">
-    <div v-if="error" class="error">{{ error }}</div>
-
-    <section class="group-card">
-      <div class="group-head">
-        <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" /><path d="M9 21 h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></svg>
-        <span class="g-title">{{ searching ? t("proc.searchResults") : t("proc.apps") }}</span>
-        <span class="g-count">{{ searching ? rows.length : appRows.length }}</span>
+      <div class="filters">
+        <Seg v-model="view" :options="viewOptions" />
+        <div class="growth-filter" :class="{ counted: growth.count }">
+          <Seg v-model="filter" :options="filterOptions" />
+          <span v-if="growth.count" :key="growth.count" class="growth-count mono" :class="{ alert: growth.alert }">{{ growth.count }}</span>
+        </div>
+        <span v-if="query" class="badge mono">{{ rowCount }}</span>
+        <button class="btn freeze" :class="{ 'freeze-pill': frozen }" :disabled="!loaded"
+          :aria-pressed="frozen" aria-keyshortcuts="Space" :title="t(frozen ? 'proc.resumeLive' : 'proc.freeze') + ' · Space'"
+          @click="toggleFreeze">
+          <i v-if="frozen" class="pulse-dot" />
+          <svg v-else width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="2"><path d="M4 2v8M8 2v8"/></svg>
+          <span v-if="frozen">{{ t('proc.frozen') }} ·</span>
+          {{ t(frozen ? "proc.resumeLive" : "proc.freeze") }}
+        </button>
+        <Seg v-model="sortBy" class="sort" :options="sortOptions" />
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>{{ t("common.name") }}</th>
-            <th class="num" :title="`总 CPU ${totals.cpu.toFixed(1)}%`">CPU</th>
-            <th class="num" :title="`已用 ${fmtBytes(totals.mem)}`">{{ t("proc.col.mem") }}</th>
-            <th class="num" :title="`全盘 ${fmtSpeed(totals.disk)}`">{{ t("proc.col.disk") }}</th>
-            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
-            <th class="ports">{{ t("proc.col.ports") }}</th>
-            <th class="op"></th>
-          </tr>
-        </thead>
-        <TransitionGroup tag="tbody" name="row">
-          <tr
-            v-for="row in visibleRows"
-            :key="row.p.pid"
-            :class="{ danger: confirmPid === row.p.pid, app: row.isApp }"
-            @contextmenu="showMenu($event, row)"
-          >
-            <td class="name" :title="row.p.path ?? row.p.name">
-              <div class="name-cell" :style="{ marginLeft: `${row.depth * 20}px` }">
-                <button v-if="row.childCount" class="caret" title="展开 / 折叠" @click="toggle(row.p.pid)">
-                  <svg viewBox="0 0 12 12" :class="{ open: expanded.has(row.p.pid) }">
-                    <path d="M4 2 L9 6 L4 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                </button>
-                <span v-else class="caret-space"></span>
-                <img
-                  v-if="row.p.path && iconCache.get(row.p.path)"
-                  class="proc-icon"
-                  :src="iconCache.get(row.p.path) ?? ''"
-                  alt=""
-                  draggable="false"
-                />
-                <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
-                <span class="proc-name" :class="{ strong: row.isApp || row.childCount > 0 }">{{ (row.isApp && row.p.display) || row.p.name }}</span>
-                <span v-if="suspended.has(row.p.pid)" class="paused-tag">{{ t("common.paused") }}</span>
-                <span v-if="row.isApp && row.groupSize > 1" class="child-count">({{ row.groupSize }})</span>
-              </div>
-            </td>
-            <td class="num">
-              <span class="val mono" :style="{ color: pctColor(row.display.cpu) }">{{ row.display.cpu.toFixed(1) }}</span>
-            </td>
-            <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
-            <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
-            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
-            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
-              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
-              <span v-else class="noport">—</span>
-            </td>
-            <td class="op">
-              <template v-if="confirmPid === row.p.pid">
-                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
-                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
-              </template>
-              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
-            </td>
-          </tr>
-        </TransitionGroup>
-      </table>
-      <div v-if="visibleRows.length === 0" class="none">{{ t("proc.none") }}</div>
-    </section>
-
-    <section v-if="bgVisible" class="group-card">
-      <div class="group-head">
-        <svg viewBox="0 0 24 24" class="g-icon"><path d="M12 3 v4 M12 17 v4 M3 12 h4 M17 12 h4 M5.6 5.6 l2.8 2.8 M15.6 15.6 l2.8 2.8 M18.4 5.6 l-2.8 2.8 M8.4 15.6 l-2.8 2.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
-        <span class="g-title">{{ t("common.background") }}</span>
-        <span class="g-count">{{ bgRows.length }}</span>
+      <div v-if="error || listError || portError" role="alert" class="err-banner">
+        {{ error || listError || portError }}
+        <button v-if="error" class="btn" @click="error = ''">{{ t("common.close") }}</button>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>{{ t("common.name") }}</th>
-            <th class="num">CPU</th>
-            <th class="num">{{ t("proc.col.mem") }}</th>
-            <th class="num">{{ t("proc.col.disk") }}</th>
-            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
-            <th class="ports">{{ t("proc.col.ports") }}</th>
-            <th class="op"></th>
-          </tr>
-        </thead>
-        <TransitionGroup tag="tbody" name="row">
-          <tr
-            v-for="row in bgRows.slice(0, 400)"
-            :key="row.p.pid"
-            :class="{ danger: confirmPid === row.p.pid }"
-            @contextmenu="showMenu($event, row)"
-          >
-            <td class="name" :title="row.p.path ?? row.p.name">
-              <div class="name-cell" :style="{ marginLeft: `${row.depth * 20}px` }">
-                <button v-if="row.childCount" class="caret" title="展开 / 折叠" @click="toggle(row.p.pid)">
-                  <svg viewBox="0 0 12 12" :class="{ open: expanded.has(row.p.pid) }">
-                    <path d="M4 2 L9 6 L4 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                </button>
-                <span v-else class="caret-space"></span>
-                <img
-                  v-if="row.p.path && iconCache.get(row.p.path)"
-                  class="proc-icon"
-                  :src="iconCache.get(row.p.path) ?? ''"
-                  alt=""
-                  draggable="false"
-                />
-                <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
-                <span class="proc-name" :class="{ strong: row.childCount > 0 }">{{ row.p.name }}</span>
-                <span v-if="suspended.has(row.p.pid)" class="paused-tag">{{ t("common.paused") }}</span>
-                <span v-if="row.childCount" class="child-count">({{ row.childCount }})</span>
-              </div>
-            </td>
-            <td class="num">
-              <span class="val mono" :style="{ color: pctColor(row.display.cpu) }">{{ row.display.cpu.toFixed(1) }}</span>
-            </td>
-            <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
-            <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
-            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
-            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
-              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
-              <span v-else class="noport">—</span>
-            </td>
-            <td class="op">
-              <template v-if="confirmPid === row.p.pid">
-                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
-                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
-              </template>
-              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
-            </td>
-          </tr>
-        </TransitionGroup>
-      </table>
-      <div v-if="bgRows.length === 0" class="none">{{ t("proc.noneBg") }}</div>
-      <div v-if="bgRows.length > 400" class="more">{{ t("proc.more") }}</div>
-    </section>
-
-    <section v-if="bgVisible" class="group-card">
-      <div class="group-head">
-        <svg viewBox="0 0 24 24" class="g-icon"><rect x="3" y="4" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /><rect x="3" y="13" width="18" height="7" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" /></svg>
-        <span class="g-title">{{ t("proc.windows") }}</span>
-        <span class="g-count">{{ windowsRows.length }}</span>
+      <div class="workspace">
+        <section ref="listEl" class="card flat table-card" :style="{ '--row-height': rowHeight + 'px' }" @scroll.passive="syncScroll">
+          <table>
+            <thead>
+              <tr>
+                <th class="name">{{ t("proc.col.name") }}</th>
+                <th class="pid">PID</th>
+                <th v-for="m in metrics" :key="m" :class="[m, { active: sortBy === m }]" :aria-sort="sortBy === m ? 'descending' : undefined">
+                  <button @click="sortBy = m">{{ t('proc.col.' + m) }}{{ sortBy === m ? ' ↓' : '' }}</button>
+                </th>
+                <th class="ports">{{ t("proc.col.ports") }}</th>
+                <th class="actions" :aria-label="t('common.kill')"></th>
+              </tr>
+            </thead>
+            <template v-for="group in visibleGroups" :key="group.key">
+              <tbody v-if="group.key">
+                <tr><td colspan="8" class="group">{{ t(group.key) }} <span class="mono">{{ group.count }}</span></td></tr>
+              </tbody>
+              <component :is="virtual ? 'tbody' : TransitionGroup" v-bind="virtual ? {} : { tag: 'tbody', name: 'row' }">
+                <tr v-if="group.before" key="before" aria-hidden="true"><td colspan="8" class="spacer" :style="{ height: group.before + 'px' }" /></tr>
+                <tr v-for="{ p, depth, values, count } in group.rows" :key="p.pid"
+                  :data-pid="p.pid" class="item" :class="{ selected: selected === p.pid }"
+                  @click="select(p.pid)" @contextmenu.prevent="showMenu(p)">
+                  <td v-if="confirm?.p.pid === p.pid" colspan="8" @click.stop>
+                    <div class="confirm">
+                      <span class="clip">{{ t(confirm.tree ? 'common.killTree' : 'common.kill') }} · {{ p.name }}</span>
+                      <span class="mono">PID {{ p.pid }}</span>
+                      <button class="btn danger" :disabled="busy.has(p.pid)" @click="end(p.pid, confirm.tree)">{{ t('common.killConfirm') }}</button>
+                      <button class="btn" @click="confirm = null">{{ t("common.cancel") }}</button>
+                    </div>
+                  </td>
+                  <template v-else>
+                    <td class="name">
+                      <div class="identity" :style="{ paddingInlineStart: Math.min(4, depth) * 12 + 'px' }">
+                        <button v-if="count > 1" class="caret" :aria-expanded="expanded.has(p.pid)" :aria-label="p.name" @click.stop="toggle(p.pid)">
+                          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 3 5 5-5 5" /></svg>
+                        </button>
+                        <span v-else-if="grouped" class="caret"></span>
+                        <span :key="p.path || p.name" v-icon class="icon" :data-path="p.path">
+                          <img v-if="p.path && icons.get(p.path)" :src="icons.get(p.path) ?? ''" alt="" draggable="false" />
+                          <template v-else>{{ p.name[0]?.toUpperCase() }}</template>
+                        </span>
+                        <button class="clip proc" :title="[p.name, 'PID ' + p.pid, p.company, p.path].filter(Boolean).join(' · ')" :class="{ parent: count > 1 }">
+                          {{ p.display || p.name }}
+                        </button>
+                        <span v-if="count > 1" class="mono size">{{ count }}</span>
+                        <span v-if="suspended(p)" class="badge orange">{{ t("common.paused") }}</span>
+                      </div>
+                    </td>
+                    <td class="mono pid">{{ p.pid }}</td>
+                    <td class="mono cpu" :class="{ sorted: sortBy === 'cpu' }" :style="{ color: pctColor(values.cpu) }">{{ values.cpu.toFixed(1) }}%</td>
+                    <td class="mono mem" :class="{ sorted: sortBy === 'mem' }" :title="growing(p) ? growthLabel(p) : undefined">
+                      <span>{{ fmtBytes(values.mem) }}</span>
+                      <span v-if="growing(p)" class="trend" :class="{ alert: p.memTrend === 'leaking' }">
+                        <i class="pulse-dot" />↗ +{{ fmtBytes(p.memGrowthBytes) }}
+                      </span>
+                    </td>
+                    <td class="mono disk" :class="{ sorted: sortBy === 'disk' }" :title="fmtSpeed(values.disk)">{{ fmtSpeedCompact(values.disk) }}</td>
+                    <td class="mono net" :class="{ sorted: sortBy === 'net' }" :title="fmtSpeed(values.net)">{{ fmtSpeedCompact(values.net) }}</td>
+                    <td class="mono ports" :title="ports.get(p.pid)?.join(', ')">{{ ports.get(p.pid)?.join(', ') || '—' }}</td>
+                    <td class="actions">
+                      <button class="kill" :title="t('common.kill')" :aria-label="t('common.kill')" :disabled="frozen || busy.has(p.pid) || !p.pid" @click.stop="confirm = { p, tree: false }">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m4 4 8 8M4 12l8-8" /></svg>
+                      </button>
+                    </td>
+                  </template>
+                </tr>
+                <tr v-if="group.after" key="after" aria-hidden="true"><td colspan="8" class="spacer" :style="{ height: group.after + 'px' }" /></tr>
+              </component>
+            </template>
+          </table>
+          <div v-if="!rowCount" class="empty">{{ t(loaded ? 'common.none' : 'ov.connecting') }}</div>
+        </section>
+        <Transition name="drawer">
+          <ProcessInspector v-if="selected != null" :pid="selected" :process="current" :busy="busy.has(selected)"
+            :icon="current?.path ? icons.get(current.path) : null" :paused="frozen ? undefined : overrides.get(selected)?.paused"
+            @select="parentJump" @close="select(null)" @open="openLocation" @pause="pause" @end="end" />
+        </Transition>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>{{ t("common.name") }}</th>
-            <th class="num">CPU</th>
-            <th class="num">{{ t("proc.col.mem") }}</th>
-            <th class="num">{{ t("proc.col.disk") }}</th>
-            <th v-if="netAvail" class="num">{{ t("proc.col.net") }}</th>
-            <th class="ports">{{ t("proc.col.ports") }}</th>
-            <th class="op"></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="row in windowsRows.slice(0, 400)"
-            :key="row.p.pid"
-            :class="{ danger: confirmPid === row.p.pid }"
-            @contextmenu="showMenu($event, row)"
-          >
-            <td class="name" :title="row.p.path ?? row.p.name">
-              <div class="name-cell">
-                <span class="caret-space"></span>
-                <img
-                  v-if="row.p.path && iconCache.get(row.p.path)"
-                  class="proc-icon"
-                  :src="iconCache.get(row.p.path) ?? ''"
-                  alt=""
-                  draggable="false"
-                />
-                <span v-else class="proc-icon placeholder">{{ (row.p.name[0] ?? "?").toUpperCase() }}</span>
-                <span class="proc-name">{{ row.p.name }}</span>
-              </div>
-            </td>
-            <td class="num">
-              <span class="val mono" :style="{ color: pctColor(row.display.cpu) }">{{ row.display.cpu.toFixed(1) }}</span>
-            </td>
-            <td class="num"><span class="val mono">{{ fmtBytes(row.p.mem) }}</span></td>
-            <td class="num"><span class="val mono">{{ fmtSpeed(row.display.disk) }}</span></td>
-            <td v-if="netAvail" class="num"><span class="val mono">{{ fmtSpeed(row.p.netRx + row.p.netTx) }}</span></td>
-            <td class="ports" :title="portsOf(row.p.pid).join(', ')">
-              <span v-if="portsOf(row.p.pid).length" class="mono">{{ fmtPorts(row.p.pid) }}</span>
-              <span v-else class="noport">—</span>
-            </td>
-            <td class="op">
-              <template v-if="confirmPid === row.p.pid">
-                <button class="btn danger" @click="kill(row.p.pid)">{{ t("common.killConfirm") }}</button>
-                <button class="btn" @click="confirmPid = null">{{ t("common.cancel") }}</button>
-              </template>
-              <button v-else class="btn" @click="confirmPid = row.p.pid">{{ t("common.kill") }}</button>
-            </td>
-          </tr>
-          <tr v-if="windowsRows.length === 0">
-            <td colspan="7" class="none">{{ t("proc.noneBg") }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.error {
-  background: color-mix(in srgb, var(--red) 10%, var(--bg-panel));
-  border: 1px solid color-mix(in srgb, var(--red) 35%, var(--line));
-  color: var(--red);
-  border-radius: 6px;
-  padding: 7px 12px;
-  font-size: 12px;
-  margin-bottom: 10px;
-}
-
-/* 分组面板：紧凑头 + 表格，实底发丝线 */
-.group-card {
-  background: var(--bg-panel);
-  border: 1px solid var(--line);
+.processes, .page-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.page-body { flex: 1; padding-top: 11px; padding-bottom: 14px; }
+.search { margin-left: auto; width: clamp(218px, 27vw, 370px); flex-shrink: 0; }
+.filters, .workspace, .identity, .confirm { display: flex; gap: 10px; align-items: center; min-width: 0; }
+.filters { margin-bottom: 11px; }
+.source { display: block; overflow: hidden; text-overflow: ellipsis; }
+.growth-filter { position: relative; display: flex; }
+.growth-filter.counted :deep(button:last-child) { padding-right: 38px; }
+.growth-count {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  translate: 0 -50%;
+  z-index: 2;
+  min-width: 22px;
+  text-align: center;
   border-radius: 8px;
-  margin-bottom: 10px;
-  overflow: hidden;
+  font-size: 10px;
+  line-height: 16px;
+  padding-inline: 3px;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  pointer-events: none;
 }
-.group-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-}
-.g-icon {
-  width: 14px;
-  height: 14px;
-  color: var(--text-3);
-}
-.g-title {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-.g-count {
-  font-size: 11px;
-  color: var(--text-3);
-  font-family: var(--font-mono);
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-.ports,
-th.ports {
-  text-align: right;
-  white-space: nowrap;
-  color: var(--text-3);
-  font-size: 12px;
-}
-.ports .mono {
-  font-family: var(--font-mono);
-}
-.noport {
-  opacity: 0.55;
-}
-thead th {
-  color: var(--text-3);
-  font-weight: 600;
-  font-size: 10.5px;
-  letter-spacing: 0.6px;
-  text-align: left;
-  padding: 5px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-inset);
-}
-tbody td {
-  padding: 4px 12px;
-  border-bottom: 1px solid var(--line);
-  color: var(--text-1);
-}
-tbody tr:last-child td {
-  border-bottom: none;
-}
-tbody tr {
-  transition: background var(--t-fast);
-}
-tbody tr:hover {
-  background: var(--bg-hover);
-}
-tbody tr.app td {
-  padding-top: 6px;
-  padding-bottom: 6px;
-}
-tbody tr.danger {
-  background: color-mix(in srgb, var(--red) 7%, var(--bg-panel));
-}
-
-/* FLIP 行位移：快而稳，不做弹簧 */
-.row-move {
-  transition: transform 0.28s var(--ease);
-}
-.row-enter-active {
-  transition: opacity 0.2s ease, transform 0.2s var(--ease);
-}
-.row-enter-from {
-  opacity: 0;
-  transform: translateX(-6px);
-}
-.row-leave-active {
-  transition: opacity 0.1s ease;
-}
-.row-leave-to {
-  opacity: 0;
-}
-
-td.name {
-  max-width: 340px;
-}
-.name-cell {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 22px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.caret {
-  flex: 0 0 15px;
-  width: 15px;
-  height: 15px;
-  border: none;
-  background: transparent;
-  color: var(--text-3);
-  border-radius: 3px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: default;
-  padding: 0;
-  transition: background var(--t-fast), color var(--t-fast);
-}
-.caret:hover {
-  background: var(--bg-active);
-  color: var(--text-1);
-}
-.caret svg {
-  width: 9px;
-  height: 9px;
-  transition: transform 0.15s var(--ease);
-}
-.caret svg.open {
-  transform: rotate(90deg);
-}
-.caret-space {
-  flex: 0 0 15px;
-  width: 15px;
-}
-.proc-icon {
-  flex: 0 0 15px;
-  width: 15px;
-  height: 15px;
-  border-radius: 3px;
-  object-fit: contain;
-}
-.proc-icon.placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-inset);
+.growth-count, .trend { color: var(--orange); }
+.alert { color: var(--red); }
+.freeze i, .trend i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.trend { display: block; font-size: 10px; line-height: 13px; }
+.trend i { width: 4px; height: 4px; margin-right: 4px; vertical-align: middle; }
+.mem > span:first-child { line-height: 14px; }
+.freeze { height: 28px; }
+.sort { margin-left: auto; }
+.workspace { flex: 1; align-items: stretch; min-height: 0; position: relative; }
+.table-card { flex: 1; padding: 0; overflow: hidden auto; container-type: inline-size; overflow-anchor: none; }
+table { table-layout: fixed; width: 100%; border-spacing: 0; font-size: 12px; }
+th, td, .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+th, td { text-align: right; padding: 0 9px; height: var(--row-height); border-bottom: 1px solid var(--line); }
+td.spacer { border: 0; padding: 0; line-height: 0; }
+th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   color: var(--text-2);
-  font-size: 8.5px;
-  font-weight: 600;
-}
-.proc-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.proc-name.strong {
-  font-weight: 600;
-}
-.child-count {
-  color: var(--text-3);
-  font-size: 10.5px;
-}
-.paused-tag {
-  flex: 0 0 auto;
-  font-size: 9.5px;
-  color: var(--orange);
-  border: 1px solid color-mix(in srgb, var(--orange) 45%, transparent);
-  border-radius: 3px;
-  padding: 0.5px 5px;
-}
-.num,
-th.num {
-  text-align: right;
-  white-space: nowrap;
-}
-th.num {
-  min-width: 78px;
-}
-.val {
-  font-size: 12px;
-}
-.op,
-th.op {
-  text-align: right;
-  white-space: nowrap;
-  width: 92px;
-}
-.op .btn {
-  margin-left: 6px;
-}
-.none {
-  text-align: center;
-  color: var(--text-3);
-  padding: 30px 0;
-  font-size: 12px;
-}
-.more {
-  text-align: center;
-  color: var(--text-3);
+  background: var(--bg-panel);
   font-size: 11.5px;
-  padding: 8px 0 10px;
+  font-weight: 500;
+}
+button:not(.btn) { color: inherit; background: transparent; border: 0; padding: 0; font: inherit; }
+th.active, th button:hover, .proc:hover { color: var(--accent); }
+.name, .group { text-align: left; }
+.pid { width: 70px; color: var(--text-2); }
+.cpu { width: 78px; }
+.mem { width: 109px; }
+.disk, .net { width: 94px; }
+.ports { width: 15%; text-align: left; color: var(--text-2); }
+.actions { width: 40px; padding: 0 6px; }
+.group { font-size: 11.5px; font-weight: 600; background: var(--bg-inset); padding-left: 14px; }
+.group span, .size { margin-left: 4px; font-weight: 400; color: var(--text-2); font-size: 11px; }
+.identity { gap: 6px; }
+.caret, .kill, .icon { display: inline-grid; place-items: center; }
+.caret { flex: 0 0 16px; height: 24px; }
+.caret svg { transition: transform var(--t-med) var(--ease); color: var(--text-2); }
+.caret[aria-expanded="true"] svg { transform: rotate(90deg); }
+.icon { width: 18px; height: 18px; flex: none; border-radius: 4px; font-size: 11px; color: var(--text-2); background: var(--bg-inset); }
+.icon img { width: 100%; height: 100%; }
+.proc { min-width: 0; text-align: left; }
+button.proc.parent { font-weight: 600; }
+.item { cursor: default; }
+.item:hover { background: var(--bg-hover); }
+.item.selected { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+.item .sorted { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+button.kill { height: 23px; width: 23px; border-radius: 5px; color: var(--text-3); }
+button.kill:hover:not(:disabled) { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.confirm { color: var(--red); }
+.confirm .mono { margin-right: auto; }
+.empty { padding: 40px 0; text-align: center; color: var(--text-2); }
+.row-move { transition: transform var(--t-slow) var(--ease); }
+.row-enter-active, .row-leave-active { transition: opacity var(--t-fast); }
+.row-enter-from, .row-leave-to { opacity: 0; }
+.drawer-enter-active, .drawer-leave-active { transition: opacity var(--t-fast), transform var(--t-med) var(--ease); }
+.drawer-enter-active { transition-duration: var(--t-med), var(--t-slow); }
+.drawer-enter-from, .drawer-leave-to { opacity: 0; transform: translateX(34px); }
+.drawer-leave-active { position: absolute; inset: 0 0 0 auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .growth-count { animation: count-in var(--t-med) var(--ease); }
+}
+@keyframes count-in { from { transform: scale(.78); opacity: .3; } }
+@media (prefers-reduced-motion: reduce) {
+  .drawer-enter-active, .drawer-leave-active, .row-move { transition: none; }
+}
+@media (max-width: 1120px) {
+  .filters { gap: 6px; }
+  .filters :deep(.seg button) { padding-inline: 6px; }
+  .freeze { padding-inline: 6px; }
+}
+@container (max-width: 810px) {
+  th, td { padding-inline: 5px; }
+  .cpu { width: 60px; }
+  .pid { width: 55px; }
+  .mem { width: 84px; }
+  .disk, .net { width: 75px; }
+  .actions { width: 33px; }
+  th { font-size: 10.5px; }
+  td { font-size: 11.5px; }
+}
+@container (max-width: 690px) {
+  .ports { display: none; }
+}
+@container (max-width: 585px) {
+  .pid { display: none; }
+  .identity { gap: 3px; }
+  .disk, .net { width: 65px; }
+  .mem { width: 80px; }
+  .trend { font-size: 9px; }
+  th, td { padding-inline: 3px; }
+  .badge { padding-inline: 3px; font-size: 10px; }
 }
 </style>

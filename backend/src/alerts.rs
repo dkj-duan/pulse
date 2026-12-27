@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::sampler::Sample;
 use crate::AppState;
+use crate::sampler::Sample;
 
 /// 每条规则触发后的冷却时间
 const COOLDOWN: Duration = Duration::from_secs(300);
@@ -62,6 +62,12 @@ pub fn evaluate(app: &AppHandle, sample: &Sample) {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
+    if !cfg.enabled || !cfg.cpu_enabled {
+        *app.state::<AppState>()
+            .cpu_high_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
     if !cfg.enabled {
         return;
     }
@@ -89,6 +95,8 @@ pub fn evaluate(app: &AppHandle, sample: &Sample) {
             {
                 fire(
                     app,
+                    sample,
+                    sample.cpu_total as f64,
                     "cpu",
                     "CPU 占用过高",
                     &format!(
@@ -110,11 +118,16 @@ pub fn evaluate(app: &AppHandle, sample: &Sample) {
         if pct >= cfg.mem_pct && !cooling(&cooldowns, "mem", now) {
             fire(
                 app,
+                sample,
+                pct as f64,
                 "mem",
                 "内存告急",
-                &format!("内存使用率已达 {:.1}%（{} / {}）", pct,
+                &format!(
+                    "内存使用率已达 {:.1}%（{} / {}）",
+                    pct,
                     crate::commands::fmt_bytes_short(sample.mem_used),
-                    crate::commands::fmt_bytes_short(sample.mem_total)),
+                    crate::commands::fmt_bytes_short(sample.mem_total)
+                ),
             );
             cooldowns.insert("mem".into(), now);
         }
@@ -132,6 +145,8 @@ pub fn evaluate(app: &AppHandle, sample: &Sample) {
             {
                 fire(
                     app,
+                    sample,
+                    free_gb,
                     &format!("disk:{}", d.mount),
                     "磁盘空间不足",
                     &format!(
@@ -145,75 +160,71 @@ pub fn evaluate(app: &AppHandle, sample: &Sample) {
     }
 
     // GPU 温度
-    if cfg.gpu_temp_enabled {
-        if let Some(g) = &sample.gpu {
-            if g.temp >= cfg.gpu_temp && !cooling(&cooldowns, "gpu-temp", now) {
-                fire(
-                    app,
-                    "gpu-temp",
-                    "GPU 温度过高",
-                    &format!("{} 温度 {}°C（阈值 {}°C）", g.name, g.temp, cfg.gpu_temp),
-                );
-                cooldowns.insert("gpu-temp".into(), now);
-            }
-        }
+    if cfg.gpu_temp_enabled
+        && let Some(g) = &sample.gpu
+        && g.temp >= cfg.gpu_temp
+        && !cooling(&cooldowns, "gpu-temp", now)
+    {
+        fire(
+            app,
+            sample,
+            g.temp as f64,
+            "gpu-temp",
+            "GPU 温度过高",
+            &format!("{} 温度 {}°C（阈值 {}°C）", g.name, g.temp, cfg.gpu_temp),
+        );
+        cooldowns.insert("gpu-temp".into(), now);
     }
 
     // 每日流量配额（当日累计收发流量，按分钟历史求和）
     if cfg.net_daily_enabled {
         let day = day_start_ms();
         let state = app.state::<AppState>();
-        let guard = state
+        // fire 也会获取 history_db，查询完成就释放锁。
+        let total = state
             .history_db
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(db) = guard.as_ref() {
-            let total = db.net_bytes_since(day);
-            if total as f64 >= cfg.net_daily_gb as f64 * 1073741824.0
-                && !cooling(&cooldowns, "net-daily", now)
-            {
-                cooldowns.insert("net-daily".into(), now);
-                fire(
-                    app,
-                    "net-daily",
-                    "每日流量告警",
-                    &format!(
-                        "当日累计流量已达 {}（阈值 {} GB）",
-                        crate::commands::fmt_bytes_short(total),
-                        cfg.net_daily_gb
-                    ),
-                );
-            }
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|db| db.net_bytes_since(day));
+        if let Some(total) = total
+            && total as f64 >= cfg.net_daily_gb as f64 * 1073741824.0
+            && !cooling(&cooldowns, "net-daily", now)
+        {
+            cooldowns.insert("net-daily".into(), now);
+            fire(
+                app,
+                sample,
+                total as f64,
+                "net-daily",
+                "每日流量告警",
+                &format!(
+                    "当日累计流量已达 {}（阈值 {} GB）",
+                    crate::commands::fmt_bytes_short(total),
+                    cfg.net_daily_gb
+                ),
+            );
         }
     }
 
     // 单进程 CPU 占用（整机归一化口径，任务管理器同源）
-    if cfg.proc_cpu_enabled {
-        let state = app.state::<AppState>();
-        let sys = state
-            .sys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let ncpu = sys.cpus().len().max(1) as f32;
-        let top = sys
-            .processes()
-            .values()
-            .map(|p| (p.cpu_usage() / ncpu, p.name().to_string_lossy().into_owned()))
-            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        drop(sys);
-        if let Some((usage, name)) = top {
-            if usage >= cfg.proc_cpu_pct && !cooling(&cooldowns, "proc-cpu", now) {
-                cooldowns.insert("proc-cpu".into(), now);
-                fire(
-                    app,
-                    "proc-cpu",
-                    "进程 CPU 占用过高",
-                    &format!(
-                        "{} 占用 {:.0}%（阈值 {:.0}%）",
-                        name, usage, cfg.proc_cpu_pct
-                    ),
-                );
-            }
+    if cfg.proc_cpu_enabled
+        && let Some(top) = sample.top_procs.first()
+    {
+        let (usage, name) = (top.cpu, &top.name);
+        if usage >= cfg.proc_cpu_pct && !cooling(&cooldowns, "proc-cpu", now) {
+            cooldowns.insert("proc-cpu".into(), now);
+            fire(
+                app,
+                sample,
+                usage as f64,
+                "proc-cpu",
+                "进程 CPU 占用过高",
+                &format!(
+                    "{} 占用 {:.0}%（阈值 {:.0}%）",
+                    name, usage, cfg.proc_cpu_pct
+                ),
+            );
         }
     }
 
@@ -242,20 +253,18 @@ fn cooling(cooldowns: &HashMap<String, Instant>, key: &str, now: Instant) -> boo
         .unwrap_or(false)
 }
 
-fn fire(app: &AppHandle, rule: &str, title: &str, body: &str) {
-    let _ = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show();
-    // 告警落库（同分钟只留最后一条）
+fn fire(app: &AppHandle, sample: &Sample, value: f64, rule: &str, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+    // 告警落库
     let state = app.state::<AppState>();
-    let guard = state
-        .history_db
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let guard = state.history_db.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(db) = guard.as_ref() {
-        db.log_alert(crate::history::now_ms_i64(), rule, body);
+        db.log_alert(crate::history::now_ms(), rule, body);
+        db.insert_spike(&crate::history::SpikeSnapshot::new(
+            sample,
+            "alert",
+            value,
+            body.to_owned(),
+        ));
     }
 }
