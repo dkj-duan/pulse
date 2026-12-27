@@ -1,11 +1,11 @@
 {
-  "version": "0.2.1",
-  "notes": "Pulse v0.2.1：主窗口顶栏、悬浮窗与系统托盘全面统一启用原创拟人化项目图标；深度优化 WebView2 与历史缓冲内存占用（专用内存直降 44%，关闭独立 GPU 驱动常驻，合并单渲染进程并默认 30s 托盘静默休眠）；彻底修复普通权限下 TCP EStats 偶发异常超大网速读数。",
-  "pub_date": "2026-12-27T10:50:00Z",
+  "version": "0.2.2",
+  "notes": "Pulse v0.2.2：设置页移除冗余更新地址输入框，直接内置双源一键检查更新；修复 Windows PID 复用导致无关应用子树错挂并虚高内存占用的问题；沿用全端新拟人图标与低内存 WebView2 优化。",
+  "pub_date": "2026-12-27T11:15:00Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcG1MYUtaenUzS3pFbEhUdDZieFVpUEtjcitieG9LbVhxQUpWSmpqZXhwWTgwYThXQWNSY3JDdkJqWXNtRDZLNGVndDh0OHZwTEhUWEtvQTNOcTh5SndVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzY4MzE2CWZpbGU6UHVsc2VfMC4yLjFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4xCnhxMzZSSml2KzNUWk9ZeE95RnNYUnZudGtmMFhTU2dLNzJvMDhiNXBOcjNyQXR1TnUyaTdhS3NGUEQ5cVJVUUhDcm5OanRTOHJBS1o1clRxc2g5R0JnPT0K",
-      "url": "https://gitee.com/duan_kangjia/pulse/releases/download/v0.2.1/Pulse_0.2.1_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcG04YW13OHFMcVpIUFRvK0l5NWwrSlVKaEh5Mks5ZWtIaW8zeHJzN2tzY3dyVVZNcmR0YVZaamtlT2V0ZVJEZnE2c1UraTdoOFFsSVVBajlTek11S2dBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzY5OTcwCWZpbGU6UHVsc2VfMC4yLjJfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4yCjVxeXExbDlXengrWDI0WUhPR3pKaGxrSDkyREgwUGxZT1ZJcDhTWXh1c3BLWkxPcUdZQmY1OW9KV2xGRHV3azV5a1ZhWWhiR3JENnl5My94NDNOOUF3PT0K",
+      "url": "https://gitee.com/duan_kangjia/pulse/releases/download/v0.2.2/Pulse_0.2.2_x64-setup.exe"
     }
   }
 }
