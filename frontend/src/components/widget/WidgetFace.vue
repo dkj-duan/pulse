@@ -281,9 +281,7 @@ const barMetrics = computed(() => cfg.value.barItems.map((key) => {
   inset: 0;
   overflow: hidden;
   border-radius: var(--radius);
-  box-shadow: inset 0 0 0 1px var(--line), inset 0 1px 0 color-mix(in srgb, var(--text-1) 12%, transparent);
-  background: color-mix(in srgb, var(--panel) var(--opacity), transparent);
-  transition: background-color var(--t-med) var(--ease), color var(--t-med) var(--ease);
+  transition: color var(--t-med) var(--ease);
   color: var(--text-1);
   font: 12px/1 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-variant-numeric: tabular-nums;
@@ -292,11 +290,23 @@ const barMetrics = computed(() => cfg.value.barItems.map((key) => {
   cursor: default;
 }
 .widget * { box-sizing: border-box; }
-.widget.glass, .widget.frosted {
+/* 底色和高光合成后统一调节不透明度，读数和操作按钮保持清晰。 */
+.widget::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--line), inset 0 1px 0 color-mix(in srgb, var(--text-1) 12%, transparent);
+  opacity: var(--opacity);
+  transition: background-color var(--t-med) var(--ease);
+}
+.widget.glass::before, .widget.frosted::before {
   background-image: linear-gradient(137deg, color-mix(in srgb, white var(--shine), transparent), transparent 52%,
     color-mix(in srgb, var(--accent) 5%, transparent));
 }
-.widget.frosted { box-shadow: inset 0 0 0 1px var(--line); }
+.widget.frosted::before { box-shadow: inset 0 0 0 1px var(--line); }
 .widget.preview { pointer-events: none; }
 .widget.preview.glass { backdrop-filter: blur(13px); }
 .face {
@@ -531,6 +541,6 @@ button.dial:hover { color: var(--text-1); }
 .strip b { color: var(--text-1); font-size: 11px; }
 .strip .transfer { gap: 9px; }
 @media (prefers-reduced-motion: reduce) {
-  .widget, .widget * { transition: none !important; animation: none !important; }
+  .widget, .widget::before, .widget * { transition: none !important; animation: none !important; }
 }
 </style>

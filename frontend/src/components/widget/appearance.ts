@@ -23,12 +23,10 @@ export function widgetTokens(cfg: WidgetConfig) {
     : Math.min(1, 78 / Math.max(1, 240 - luma));
   const ink = strength < 1
     ? `color-mix(in srgb, ${color} ${Math.round(strength * 100)}%, var(--text-1))` : color;
-  const opacity = cfg.surface === "glass" ? 0.49 + cfg.opacity * 0.3
-    : cfg.surface === "solid" ? 1 : 0.52 + cfg.opacity * 0.43;
   return {
     "--panel": tone.panel, "--text-1": tone.text, "--accent": ink, "--teal": tone.second,
     "--green": light ? "#08784c" : "#64e8a4", "--orange": light ? "#a75408" : "#ffbf69",
-    "--red": light ? "#be283f" : "#ff8089", "--opacity": `${opacity * 100}%`,
+    "--red": light ? "#be283f" : "#ff8089", "--opacity": cfg.surface === "solid" ? 1 : cfg.opacity,
     "--radius": cfg.mode === "pill" ? "999px" : `${({ sharp: 8, normal: 14, round: 20 })[cfg.radius] * cfg.fontScale}px`,
     "--shine": light ? "28%" : "8%",
   };

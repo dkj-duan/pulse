@@ -1,11 +1,11 @@
 {
-  "version": "0.2.3",
-  "notes": "Pulse v0.2.3：主应用全 7 页精密排版与统一按钮控件/动效重构（12 列概览网格、两段式页头、统一 28px/24px 控件与危险确认框、侧栏滑移指示条）；全新 Windows 11 原生毛玻璃四形态悬浮窗（新增迷你双环仪表盘、3 种材质、5 套精调底色、自定义强调色/圆角/指标顺序、设置页实时预览工作室）；深度内存减重与 Windows 真实磁盘归属计数（后台常驻压至 ~48 MiB，彻底消除 WebView2 虚高磁盘 I/O）。",
-  "pub_date": "2026-12-27T14:55:00Z",
+  "version": "0.2.4",
+  "notes": "Pulse v0.2.4 修复 Windows 浅色模式下「跟随系统」误用深色的问题。悬浮窗背景按滑块百分比显示，设置页以原尺寸预览，并标明预览背景与实际桌面的区别。",
+  "pub_date": "2026-12-29T16:09:15Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcG5kbFFiWjFuNFRaL1Z6a3dQemJsT0FzTWh0c0ZtbTJpZldTMmpia0xvMCtQdTVNMENiWjRrcERGWFpDczhRUWN6UnNUd3k1ck51NXVqOWpMbTFtTlFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzgzMjMzCWZpbGU6UHVsc2VfMC4yLjNfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi4zClY0bWhvdjgyY1FTQ1BXc0tMeW1pcTVkT0FYeXUxRFZpcnltRVZNSzRpUVVIa243cGlIQUx5NzZvSHFUVXdnOHQvZ1lhNlhCSG0vRHEzSlR3OXprNEF3PT0K",
-      "url": "https://github.com/dkj-duan/pulse/releases/download/v0.2.3/Pulse_0.2.3_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSREEyNThGdTZOcGpLT2Fma1drUG44QldrVk13V1BQcW5VRWhsRW9Bc0RBS3FiZDZrK1VjUklCU1pQSkdrVE5FUnpaYXQ0MHB1ek5uR3pYTXpGcWdYS0sxTkFpSm9ScVFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTYwNTQ5CWZpbGU6UHVsc2VfMC4yLjRfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMi40CnhhTjNiMVcyRUNuUkJpV1NRNmRLNTFSWDE3cVB5aWwvbXdLUTQvQ3BmYnhVc2V4dS9oYTIrVlYyOGxsWENrOU9vSkRrWUppWElaeGl0UEUrTitwYUFBPT0K",
+      "url": "https://github.com/dkj-duan/pulse/releases/download/v0.2.4/Pulse_0.2.4_x64-setup.exe"
     }
   }
 }

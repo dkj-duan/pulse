@@ -329,7 +329,6 @@ pub fn update(
         || guard.widget.theme_style != next.widget.theme_style
         || guard.widget.radius != next.widget.radius
         || guard.widget.mode != next.widget.mode
-        || guard.widget.opacity != next.widget.opacity
         || guard.widget.font_scale != next.widget.font_scale;
     next.sync_runtime(&state);
     *guard = next.clone();

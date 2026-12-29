@@ -1,6 +1,6 @@
 [package]
 name = "pulse"
-version = "0.2.3"
+version = "0.2.4"
 description = "Pulse - 桌面系统监控"
 authors = ["you"]
 edition = "2024"

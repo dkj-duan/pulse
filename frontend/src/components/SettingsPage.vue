@@ -424,7 +424,7 @@ onBeforeUnmount(() => {
             <output class="mono">{{ s.key === 'opacity' && widget.surface === 'solid' ? 100 : Math.round((preview[s.key] ?? widget[s.key]) * 100) }}%</output>
           </label>
         </div>
-        <small v-if="widget.surface !== 'solid'" class="wheel-hint">
+        <small v-if="widget.surface !== 'solid' && !widget.clickThrough" class="wheel-hint">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
             <rect x="3.5" y="1" width="9" height="14" rx="4.5" /><path d="M8 4v3" />
           </svg>
